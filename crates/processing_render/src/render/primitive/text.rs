@@ -144,7 +144,7 @@ pub fn text(
 
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, color, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         tessellate_layout(
             mesh,
             &layout,
@@ -173,7 +173,7 @@ pub fn text_stroke(
 
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, color, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         stroke_layout(
             mesh,
             &layout,
@@ -243,7 +243,7 @@ pub fn text_bounds(
         let layout = build_layout(font_cx, layout_cx, content, Color::BLACK, params);
 
         // the text origin is the layout's top-left corner
-        let (box_x, box_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (box_x, box_y) = compute_text_origin(&layout, x, y, params);
         let width = layout.width();
         let height = match params.max_h {
             Some(h) => layout.height().min(h),
@@ -293,7 +293,7 @@ pub fn text_lines(
     }
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, Color::BLACK, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         let mut result = Vec::new();
 
         for line_idx in 0..layout.len() {
@@ -314,7 +314,7 @@ pub fn text_lines(
             result.push(TextLineInfo {
                 text: line_text.to_string(),
                 rect: [
-                    base_x,
+                    base_x + metrics.offset,
                     line_y,
                     metrics.advance,
                     metrics.ascent + metrics.descent,
@@ -338,7 +338,7 @@ pub fn text_glyph_rects(
     }
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, Color::BLACK, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         let mut result = Vec::new();
 
         for line_idx in 0..layout.len() {
@@ -386,7 +386,7 @@ pub fn text_to_paths(
 
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, Color::BLACK, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         extract_glyph_path_commands(&layout, base_x, base_y, params.max_h)
     })
 }
@@ -410,7 +410,7 @@ pub fn text_to_points(
 
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, Color::BLACK, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         let glyph_paths = extract_glyph_lyon_paths(&layout, base_x, base_y, params.max_h);
 
         let step = sample_factor.max(0.001);
@@ -491,7 +491,7 @@ pub fn text_to_model(
 
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, Color::WHITE, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         let glyph_paths = extract_glyph_lyon_paths_yup(&layout, base_x, base_y, params.max_h);
 
         let half_depth = depth / 2.0;
@@ -698,22 +698,32 @@ impl<'a> FillGeometryBuilder for Extrusion3DBuilder<'a> {
 
 /// Absolute position of the layout's top-left corner — parley's glyph
 /// positions are measured against it. `y` is the first line's baseline for
-/// `Baseline` align, otherwise the top/center/bottom of the text block.
-fn compute_text_origin(layout: &Layout<Color>, x: f32, y: f32, align_v: TextAlignV) -> (f32, f32) {
+/// `Baseline` align, otherwise the top/center/bottom of the text block. `x` is
+/// the left edge of a text box; without a box it is the point that the text is
+/// aligned to.
+fn compute_text_origin(layout: &Layout<Color>, x: f32, y: f32, params: &TextParams) -> (f32, f32) {
     let total_height = layout.height();
     let first_baseline = layout
         .get(0)
         .map(|line| line.metrics().baseline)
         .unwrap_or(0.0);
 
-    let y_offset = match align_v {
+    let y_offset = match params.align_v {
         TextAlignV::Baseline => y - first_baseline,
         TextAlignV::Top => y,
         TextAlignV::Center => y - total_height / 2.0,
         TextAlignV::Bottom => y - total_height,
     };
 
-    (x, y_offset)
+    // The layout already aligns its lines inside a box, or inside the widest line if there is
+    // no box. In that case the block itself still has to move to its place around `x`.
+    let x_offset = match (params.max_w, params.align_h) {
+        (Some(_), _) | (None, TextAlignH::Left) => x,
+        (None, TextAlignH::Center) => x - layout.width() / 2.0,
+        (None, TextAlignH::Right) => x - layout.width(),
+    };
+
+    (x_offset, y_offset)
 }
 
 /// Extract text outlines, one `PathCommand` vec per contour.
@@ -730,7 +740,7 @@ pub fn text_to_contours(
 
     text_cx.with(|font_cx, layout_cx| {
         let layout = build_layout(font_cx, layout_cx, content, Color::BLACK, params);
-        let (base_x, base_y) = compute_text_origin(&layout, x, y, params.align_v);
+        let (base_x, base_y) = compute_text_origin(&layout, x, y, params);
         let lyon_paths = extract_glyph_lyon_paths(&layout, base_x, base_y, params.max_h);
 
         let mut contours = Vec::new();
@@ -1287,5 +1297,67 @@ impl OutlinePen for LyonOutlinePen {
 
     fn close(&mut self) {
         self.builder.end(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(align_h: TextAlignH, max_w: Option<f32>) -> TextParams<'static> {
+        TextParams {
+            text_size: 20.0,
+            align_h,
+            align_v: TextAlignV::Baseline,
+            leading: None,
+            max_w,
+            max_h: None,
+            wrap: TextWrapMode::Word,
+            font_family: None,
+            text_style: TextStyle::Normal,
+            text_weight: None,
+            text_variations: &[],
+            text_features: &[],
+            glyph_colors: None,
+        }
+    }
+
+    #[test]
+    fn align_moves_text_around_x() {
+        let cx = TextContext::new();
+        let left = |align| text_bounds("Hello", 100.0, 50.0, &params(align, None), &cx);
+        let [x, _, w, _] = left(TextAlignH::Left);
+        assert!(w > 0.0);
+        assert_eq!(x, 100.0);
+        assert!((left(TextAlignH::Center)[0] - (100.0 - w / 2.0)).abs() < 0.01);
+        assert!((left(TextAlignH::Right)[0] - (100.0 - w)).abs() < 0.01);
+    }
+
+    #[test]
+    fn every_line_is_aligned_to_x() {
+        let cx = TextContext::new();
+        let text = "A longer line\nshort";
+        let right = text_lines(text, 100.0, 50.0, &params(TextAlignH::Right, None), &cx);
+        let center = text_lines(text, 100.0, 50.0, &params(TextAlignH::Center, None), &cx);
+        assert_eq!(right.len(), 2);
+        for line in &right {
+            assert!((line.rect[0] + line.rect[2] - 100.0).abs() < 0.01);
+        }
+        for line in &center {
+            assert!((line.rect[0] + line.rect[2] / 2.0 - 100.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn text_box_keeps_its_left_edge() {
+        let cx = TextContext::new();
+        let lines = text_lines(
+            "Hello",
+            100.0,
+            50.0,
+            &params(TextAlignH::Right, Some(200.0)),
+            &cx,
+        );
+        assert!((lines[0].rect[0] + lines[0].rect[2] - 300.0).abs() < 0.01);
     }
 }
