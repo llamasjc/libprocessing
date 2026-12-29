@@ -155,6 +155,8 @@ pub struct ProcessingProjection {
     pub height: f32,
     pub near: f32,
     pub far: f32,
+    /// ortho() was given bounds: keep their size instead of following the canvas
+    pub fixed: bool,
 }
 
 impl ProcessingProjection {
@@ -164,6 +166,7 @@ impl ProcessingProjection {
             height,
             near: 0.0,
             far: 1000.0,
+            fixed: false,
         }
     }
 }
@@ -186,6 +189,9 @@ impl CameraProjection for ProcessingProjection {
     }
 
     fn update(&mut self, _width: f32, _height: f32) {
+        if self.fixed {
+            return;
+        }
         // this gets called with the render target's physical dimensions (i.e. accounting for
         // scale factor), but our projection is in logical pixel units
         self.width = _width;
@@ -489,6 +495,7 @@ pub fn ortho(
         height: top - bottom,
         near,
         far,
+        fixed: true,
     });
 
     Ok(())
@@ -942,6 +949,7 @@ mod tests {
             height: 600.0,
             near: 0.1,
             far: 1000.0,
+            fixed: false,
         };
         let clip_matrix = proj.get_clip_from_view();
         // Check some values in the matrix to ensure it's correct
