@@ -12,6 +12,7 @@ mod triangle;
 pub use arc::{arc_fill, arc_stroke};
 use bevy::{
     asset::RenderAssetUsages,
+    math::Affine3A,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
 };
@@ -19,6 +20,7 @@ pub use curves::{bezier, curve};
 pub use ellipse::ellipse;
 pub use line::line;
 use lyon::{
+    geom::Point,
     path::Path,
     tessellation::{
         FillOptions, FillTessellator, LineCap, LineJoin, StrokeOptions, StrokeTessellator,
@@ -139,6 +141,7 @@ pub(crate) fn fast_closed_stroke(
     if !(weight > 0.0) || !weight.is_finite() || pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
         return false;
     }
+    let pts: Vec<(f32, f32)> = pts.iter().map(|p| snap(p.0, p.1)).collect();
     let half = weight / 2.0;
     // which way round the points go, and that every corner turns that way
     let mut area = 0.0;
@@ -201,6 +204,78 @@ pub(crate) fn fast_closed_stroke(
     push_flat(mesh, &pos, &idx, color)
 }
 
+/// Whether outlines snap to the middle of a pixel, see [`set_stroke_snapping`].
+static STROKE_SNAPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Where the canvas puts the shape whose outline is being built, when outlines snap.
+    static SNAP: std::cell::Cell<Option<(Affine3A, Affine3A)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Move the corners of every outline to the middle of a pixel, like Java's default renderer
+/// (JAVA2D): a line one pixel wide at x = 10 fills column 10, instead of half of 9 and half
+/// of 10. For the whole process and for 2D sketches. Off by default.
+pub fn set_stroke_snapping(on: bool) {
+    STROKE_SNAPPING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Builds an outline whose corners snap, if they do, where `transform` puts them.
+pub(crate) fn with_snapping<T>(transform: Affine3A, build: impl FnOnce() -> T) -> T {
+    let on = STROKE_SNAPPING.load(std::sync::atomic::Ordering::Relaxed)
+        && transform.matrix3.determinant().abs() > 1e-6;
+    SNAP.set(on.then(|| (transform, transform.inverse())));
+    let out = build();
+    SNAP.set(None);
+    out
+}
+
+pub(crate) fn snap(x: f32, y: f32) -> (f32, f32) {
+    let Some((to, from)) = SNAP.get() else {
+        return (x, y);
+    };
+    let p = to.transform_point3(Vec3::new(x, y, 0.0));
+    if !p.is_finite() {
+        return (x, y);
+    }
+    // the small step keeps a corner that rounding left just under a whole pixel in that pixel
+    let q = Vec3::new((p.x + 1e-3).floor() + 0.5, (p.y + 1e-3).floor() + 0.5, p.z);
+    let q = from.transform_point3(q);
+    (q.x, q.y)
+}
+
+/// The box of an ellipse or arc, snapped at two opposite corners: center and size.
+pub(crate) fn snap_box(cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let (x1, y1) = snap(cx - w / 2.0, cy - h / 2.0);
+    let (x2, y2) = snap(cx + w / 2.0, cy + h / 2.0);
+    ((x1 + x2) / 2.0, (y1 + y2) / 2.0, x2 - x1, y2 - y1)
+}
+
+fn snap_path(path: &Path) -> Path {
+    use lyon::path::Event;
+    let to = |p: Point<f32>| snap(p.x, p.y).into();
+    // a curve's handles move along with the end they belong to
+    let along = |c: Point<f32>, p: Point<f32>| c + (Point::from(snap(p.x, p.y)) - p);
+    let mut out = Path::builder();
+    for event in path.iter() {
+        match event {
+            Event::Begin { at } => {
+                out.begin(to(at));
+            }
+            Event::Line { to: p, .. } => {
+                out.line_to(to(p));
+            }
+            Event::Quadratic { from, ctrl, to: p } => {
+                out.quadratic_bezier_to(along(ctrl, from).lerp(along(ctrl, p), 0.5), to(p));
+            }
+            Event::Cubic { from, ctrl1, ctrl2, to: p } => {
+                out.cubic_bezier_to(along(ctrl1, from), along(ctrl2, p), to(p));
+            }
+            Event::End { close, .. } => out.end(close),
+        }
+    }
+    out.build()
+}
+
 pub fn tessellate_path(
     mesh: &mut Mesh,
     path: &Path,
@@ -217,6 +292,8 @@ pub fn tessellate_path(
                 .expect("Failed to tessellate fill");
         }
         TessellationMode::Stroke(weight) => {
+            let snapped = SNAP.get().is_some().then(|| snap_path(path));
+            let path = snapped.as_ref().unwrap_or(path);
             let mut tessellator = StrokeTessellator::new();
             let options = StrokeOptions::default()
                 .with_line_width(weight)
@@ -243,4 +320,20 @@ pub fn empty_mesh() -> Mesh {
     mesh.insert_indices(Indices::U32(Vec::new()));
 
     mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corners_snap_to_the_middle_of_a_pixel_only_when_asked() {
+        let twice = Affine3A::from_scale(Vec3::new(2.0, 2.0, 1.0));
+        assert_eq!(with_snapping(twice, || snap(10.0, 3.3)), (10.0, 3.3));
+        set_stroke_snapping(true);
+        assert_eq!(with_snapping(Affine3A::IDENTITY, || snap(10.0, 3.3)), (10.5, 3.5));
+        assert_eq!(with_snapping(twice, || snap(10.0, 3.3)), (10.25, 3.25));
+        set_stroke_snapping(false);
+        assert_eq!(snap(10.0, 3.3), (10.0, 3.3));
+    }
 }

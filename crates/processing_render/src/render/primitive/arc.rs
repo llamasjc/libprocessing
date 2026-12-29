@@ -84,6 +84,9 @@ pub fn arc_stroke(
     weight: f32,
     stroke_config: &StrokeConfig,
 ) {
+    // the box snaps, not every one of the short lines the arc is made of
+    let (cx, cy, w, h) = super::snap_box(cx, cy, w, h);
+    super::SNAP.set(None);
     let path = arc_path(cx, cy, w, h, start, stop, mode, false);
     tessellate_path(
         mesh,

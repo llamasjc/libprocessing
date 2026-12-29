@@ -56,6 +56,10 @@ pub fn ellipse(
     mode: TessellationMode,
     stroke_config: &StrokeConfig,
 ) {
+    let (cx, cy, w, h) = match mode {
+        TessellationMode::Stroke(_) => super::snap_box(cx, cy, w, h),
+        TessellationMode::Fill => (cx, cy, w, h),
+    };
     if fast_ellipse(mesh, cx, cy, w, h, color, &mode) {
         return;
     }

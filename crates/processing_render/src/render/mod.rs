@@ -501,6 +501,9 @@ pub fn flush_draw_commands(
 
                         if let Some(ref mut mesh) = batch.current_mesh {
                             let stroke_config = state.style.stroke_config;
+                            let (x, y) = primitive::with_snapping(state.transform.current(), || {
+                                primitive::snap(x, y)
+                            });
                             ellipse(
                                 mesh,
                                 x,
@@ -1696,7 +1699,9 @@ fn add_stroke(
     }
 
     if let Some(ref mut mesh) = batch.current_mesh {
-        tessellate(mesh, color, stroke_weight);
+        primitive::with_snapping(state.transform.current(), || {
+            tessellate(mesh, color, stroke_weight)
+        });
     }
 }
 

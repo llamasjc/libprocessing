@@ -45,6 +45,7 @@ fn fast_line(
     stroke_config: &StrokeConfig,
 ) -> bool {
     use crate::render::command::StrokeCapMode;
+    let ((x1, y1), (x2, y2)) = (super::snap(x1, y1), super::snap(x2, y2));
     let (dx, dy) = (x2 - x1, y2 - y1);
     let len = (dx * dx + dy * dy).sqrt();
     if !(weight > 0.0) || !(len > 0.0) || !len.is_finite() || !weight.is_finite() {

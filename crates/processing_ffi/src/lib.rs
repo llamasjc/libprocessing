@@ -4054,6 +4054,13 @@ pub extern "C" fn processing_graphics_set_bloom(graphics_id: u64, intensity: f32
     error::check(|| graphics_bloom(Entity::from_bits(graphics_id), intensity, threshold));
 }
 
+/// Move the corners of outlines to the middle of a pixel, like Java's default renderer, so thin
+/// lines are sharp. For the whole process and for 2D sketches. Off by default.
+#[unsafe(no_mangle)]
+pub extern "C" fn processing_set_stroke_snapping(on: bool) {
+    processing::prelude::render::primitive::set_stroke_snapping(on);
+}
+
 /// Mix see-through colors as the screen (sRGB) values Java's Processing mixes, instead of as light.
 /// For the whole process. Call it before creating a graphics or a shader. Off by default.
 #[unsafe(no_mangle)]
