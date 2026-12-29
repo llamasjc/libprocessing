@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bevy::color::{Color, Hsla, Hsva, Hwba, Laba, Lcha, LinearRgba, Oklaba, Oklcha, Srgba, Xyza};
 use bevy::prelude::Component;
 
@@ -190,5 +193,62 @@ mod tests {
         assert!((mode.scale(180.0, 0) - 180.0).abs() < 0.01);
         assert!((mode.scale(50.0, 1) - 0.5).abs() < 1e-4);
         assert!((mode.scale(50.0, 2) - 0.5).abs() < 1e-4);
+    }
+}
+
+static SRGB_BLENDING: AtomicBool = AtomicBool::new(false);
+
+/// Mix see-through colors as the screen values Java's Processing mixes, instead of as light.
+/// Canvases then hold screen (sRGB) values, and Bevy turns them into light when it shows them.
+/// For the whole process: set it before creating a canvas or a shader. Off by default.
+pub fn set_srgb_blending(on: bool) {
+    SRGB_BLENDING.store(on, Ordering::Relaxed);
+}
+
+pub fn srgb_blending() -> bool {
+    SRGB_BLENDING.load(Ordering::Relaxed)
+}
+
+/// Converts the pixels of a float canvas between light and screen values, all but alpha.
+/// 8-bit canvases hold the same bytes either way.
+pub(crate) fn convert_canvas_bytes(
+    bytes: &mut [u8],
+    format: bevy::render::render_resource::TextureFormat,
+    to_screen: bool,
+) {
+    use bevy::render::render_resource::TextureFormat;
+    use half::f16;
+    let convert = |v: f32| {
+        if to_screen {
+            Srgba::gamma_function_inverse(v)
+        } else {
+            Srgba::gamma_function(v)
+        }
+    };
+    match format {
+        TextureFormat::Rgba16Float => {
+            // every half float once: a canvas has far more pixels
+            static TABLES: [OnceLock<Vec<u16>>; 2] = [OnceLock::new(), OnceLock::new()];
+            let table = TABLES[to_screen as usize].get_or_init(|| {
+                (0..=u16::MAX)
+                    .map(|b| f16::from_f32(convert(f16::from_bits(b).to_f32())).to_bits())
+                    .collect()
+            });
+            for pixel in bytes.chunks_exact_mut(8) {
+                for c in pixel[..6].chunks_exact_mut(2) {
+                    let v = table[u16::from_le_bytes([c[0], c[1]]) as usize];
+                    c.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        TextureFormat::Rgba32Float => {
+            for pixel in bytes.chunks_exact_mut(16) {
+                for c in pixel[..12].chunks_exact_mut(4) {
+                    let v = convert(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    c.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        _ => {}
     }
 }

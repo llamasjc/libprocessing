@@ -99,6 +99,11 @@ fn fragment(
 
     // apply in-shader post processing (fog, alpha-premultiply, and also tonemapping, debanding if the camera is non-hdr)
     // note this does not include fullscreen postprocessing effects like bloom.
+#ifdef PROCESSING_SRGB_BLENDING
+    // the canvas holds screen values, so that see-through colors mix like Java's
+    let light = max(out.color.rgb, vec3(0.0));
+    out.color = vec4(select(1.055 * pow(light, vec3(1.0 / 2.4)) - 0.055, light * 12.92, light <= vec3(0.0031308)), out.color.a);
+#endif
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 #endif
 

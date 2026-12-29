@@ -486,6 +486,11 @@ impl BlendMode {
                     operation: Add,
                 },
             }),
+            // Processing's P2D and P3D: the source's alpha doesn't count
+            Self::Multiply if crate::color::srgb_blending() => Some(BlendState {
+                color: color(Zero, Src, Add),
+                alpha: ALPHA_ADDITIVE,
+            }),
             Self::Multiply => Some(BlendState {
                 color: color(Dst, OneMinusSrcAlpha, Add),
                 alpha: ALPHA_ADDITIVE,

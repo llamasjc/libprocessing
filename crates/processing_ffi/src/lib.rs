@@ -4054,6 +4054,13 @@ pub extern "C" fn processing_graphics_set_bloom(graphics_id: u64, intensity: f32
     error::check(|| graphics_bloom(Entity::from_bits(graphics_id), intensity, threshold));
 }
 
+/// Mix see-through colors as the screen (sRGB) values Java's Processing mixes, instead of as light.
+/// For the whole process. Call it before creating a graphics or a shader. Off by default.
+#[unsafe(no_mangle)]
+pub extern "C" fn processing_set_srgb_blending(on: bool) {
+    processing::prelude::color::set_srgb_blending(on);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn processing_graphics_remove_bloom(graphics_id: u64) {
     error::clear_error();

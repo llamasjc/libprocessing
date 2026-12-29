@@ -232,12 +232,86 @@ pub(crate) fn compile_shader_with_features(
             .flags
             .insert((*name).to_string(), (*enabled).into());
     }
+    let srgb = crate::color::srgb_blending();
+    options
+        .features
+        .flags
+        .insert("processing_srgb_blending".to_string(), srgb.into());
     let compiled = wesl::compile(&module_path, &resolver, &wesl::EscapeMangler, &options)
         .map_err(|e| ProcessingError::ShaderCompilationError(e.to_string()))?;
-    let wgsl = compiled.to_string();
+    let mut wgsl = compiled.to_string();
+    if srgb {
+        wgsl = encode_fragment_output(&wgsl);
+    }
     let module = naga::front::wgsl::parse_str(&wgsl)
         .map_err(|e| ProcessingError::ShaderCompilationError(e.to_string()))?;
     Ok((wgsl, module))
+}
+
+/// With sRGB blending the canvas holds screen values, while shaders return light: the fragment
+/// entry point becomes a plain function, and a new one converts what it returns.
+/// `wgsl` is what wesl prints. A shader that returns a struct is left as it is.
+fn encode_fragment_output(wgsl: &str) -> String {
+    let convert = || -> Option<String> {
+        let entry = wgsl.find("@fragment")?;
+        let open = entry + wgsl[entry..].find("fn ")? + 3;
+        let args = open + wgsl[open..].find('(')?;
+        let name = wgsl[open..args].trim();
+        let mut depth = 0;
+        let close = args
+            + wgsl[args..].find(|c| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })?;
+        let body = close + wgsl[close..].find('{')?;
+        let returns: String = wgsl[close + 1..body].split_whitespace().collect();
+        if returns != "->@location(0)vec4<f32>" && returns != "->@location(0)vec4f" {
+            return None;
+        }
+        // `@builtin(position) p: vec4<f32>, in: Input`: the plain function takes no attributes
+        let params = &wgsl[args + 1..close];
+        let mut plain = String::new();
+        let mut rest = params;
+        while let Some(at) = rest.find('@') {
+            plain.push_str(&rest[..at]);
+            rest = rest[at + 1..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+            if let Some(inner) = rest.strip_prefix('(') {
+                rest = &inner[inner.find(')')? + 1..];
+            }
+        }
+        plain.push_str(rest);
+        // commas inside `vec4<...>` don't separate parameters
+        let mut level = 0;
+        let names: Vec<&str> = plain
+            .split(|c| {
+                level += match c {
+                    '<' => 1,
+                    '>' => -1,
+                    _ => 0,
+                };
+                c == ',' && level == 0
+            })
+            .filter_map(|p| p.split_once(':').map(|(n, _)| n.trim()))
+            .collect();
+        Some(format!(
+            "{}fn {name}_as_light({plain}) -> vec4<f32> {}
+@fragment
+fn {name}({params}) -> @location(0) vec4<f32> {{
+    let color_as_light = {name}_as_light({});
+    let rgb_as_light = max(color_as_light.rgb, vec3<f32>(0.0));
+    return vec4<f32>(select(1.055 * pow(rgb_as_light, vec3<f32>(1.0 / 2.4)) - 0.055, rgb_as_light * 12.92, rgb_as_light <= vec3<f32>(0.0031308)), color_as_light.a);
+}}
+",
+            &wgsl[..entry],
+            &wgsl[body..],
+            names.join(", "),
+        ))
+    };
+    convert().unwrap_or_else(|| wgsl.to_string())
 }
 
 pub fn create_shader(

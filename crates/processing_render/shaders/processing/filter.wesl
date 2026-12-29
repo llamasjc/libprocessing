@@ -16,8 +16,17 @@ struct FullscreenVertexOutput {
     @location(0) uv: vec2<f32>,
 }
 
+@if(!processing_srgb_blending)
 fn sample(uv: vec2<f32>) -> vec4<f32> {
     return textureSample(screen_texture, texture_sampler, uv);
+}
+
+// The canvas holds screen (sRGB) values: filters work on light.
+@if(processing_srgb_blending)
+fn sample(uv: vec2<f32>) -> vec4<f32> {
+    let c = textureSample(screen_texture, texture_sampler, uv);
+    let s = max(c.rgb, vec3<f32>(0.0));
+    return vec4<f32>(select(pow((s + 0.055) / 1.055, vec3<f32>(2.4)), s / 12.92, s <= vec3<f32>(0.04045)), c.a);
 }
 
 // Sample an arbitrary input texture (e.g. a composite's source operand) with the

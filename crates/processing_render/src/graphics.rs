@@ -306,6 +306,10 @@ pub fn create(
         entity_commands.insert(Hdr);
     }
 
+    if crate::color::srgb_blending() {
+        entity_commands.insert(bevy::camera::CompositingSpace::Srgb);
+    }
+
     let entity = entity_commands.id();
 
     Ok(entity)
@@ -783,7 +787,7 @@ pub fn readback_raw(
 
     // strip row padding
     let bytes_per_row = graphics.size.width as usize * px_size;
-    let unpadded = if padded_bytes_per_row != bytes_per_row {
+    let mut unpadded: Vec<u8> = if padded_bytes_per_row != bytes_per_row {
         data.chunks_exact(padded_bytes_per_row)
             .take(graphics.size.height as usize)
             .flat_map(|row| &row[..bytes_per_row])
@@ -792,6 +796,10 @@ pub fn readback_raw(
     } else {
         data
     };
+
+    if crate::color::srgb_blending() {
+        crate::color::convert_canvas_bytes(&mut unpadded, graphics.texture_format, false);
+    }
 
     Ok(ReadbackData {
         bytes: unpadded,
@@ -873,7 +881,10 @@ pub fn prepare_update_region(
         .get::<Graphics>(entity)
         .ok_or(ProcessingError::GraphicsNotFound)?;
     let px_size = pixel_size(graphics.texture_format)? as u32;
-    let data = pixels_to_bytes(pixels, graphics.texture_format)?;
+    let mut data = pixels_to_bytes(pixels, graphics.texture_format)?;
+    if crate::color::srgb_blending() {
+        crate::color::convert_canvas_bytes(&mut data, graphics.texture_format, true);
+    }
 
     Ok((data, px_size))
 }

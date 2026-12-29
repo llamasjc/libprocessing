@@ -436,6 +436,11 @@ impl MaterialExtension for ProcessingMaterial {
             key.bind_group_data.blend_state,
             key.bind_group_data.depth_write,
         );
+        if crate::color::srgb_blending()
+            && let Some(fragment) = &mut descriptor.fragment
+        {
+            fragment.shader_defs.push("PROCESSING_SRGB_BLENDING".into());
+        }
         if key.bind_group_data.depth_test == Some(false)
             && let Some(depth_stencil) = &mut descriptor.depth_stencil
         {
