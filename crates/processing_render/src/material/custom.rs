@@ -58,6 +58,8 @@ use processing_core::error::{ProcessingError, Result};
 
 #[derive(Clone, Hash, PartialEq)]
 struct CustomMaterialKey {
+    /// pipelines are cached by key: without this, every shader drew with the first one's
+    shader: AssetId<ShaderAsset>,
     blend_state: Option<BlendState>,
     double_sided: Option<bool>,
     depth_write: Option<bool>,
@@ -723,6 +725,7 @@ impl ErasedRenderAsset for CustomMaterial {
             base_specialize: Some(base_specialize),
             material_layout: Some(bind_group_layout),
             material_key: ErasedMaterialKey::new(CustomMaterialKey {
+                shader: source_asset.shader_handle.id(),
                 blend_state,
                 double_sided: source_asset.double_sided,
                 depth_write: source_asset.depth_write,
