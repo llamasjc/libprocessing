@@ -28,6 +28,7 @@ use bevy::{
 use crate::{
     Flush,
     image::{Image, create_readback_buffer, pixel_size, pixels_to_bytes},
+    pixel_cache::PixelCache,
     render::{
         BATCH_INDEX_STEP, RenderState,
         command::{CommandBuffer, DrawCommand},
@@ -821,6 +822,7 @@ pub fn update_region_write(
         u32,
     )>,
     graphics_query: Query<&Graphics>,
+    mut caches: Query<&mut PixelCache>,
     render_queue: Res<RenderQueue>,
 ) -> Result<()> {
     let graphics = graphics_query
@@ -855,6 +857,15 @@ pub fn update_region_write(
             depth_or_array_layers: 1,
         },
     );
+
+    if let Ok(mut cache) = caches.get_mut(entity) {
+        // the texture may hold screen values, but the cache holds what readback_raw returns
+        let mut data = data;
+        if crate::color::srgb_blending() {
+            crate::color::convert_canvas_bytes(&mut data, graphics.texture_format, false);
+        }
+        cache.write(x, y, width, px_size, &data);
+    }
 
     Ok(())
 }

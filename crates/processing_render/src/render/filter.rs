@@ -153,6 +153,7 @@ pub fn apply(app: &mut App, graphics: Entity, filter: Entity) -> Result<()> {
 /// an update of its own: for a filter whose shader was already used (so its
 /// asset is in the render world) on a target with nothing left to draw.
 pub fn apply_now(app: &mut App, graphics: Entity, filter: Entity) -> Result<()> {
+    crate::pixel_cache::clear(app, graphics);
     let (shader, handle, entry, layouts, passes) = {
         let f = app
             .world()

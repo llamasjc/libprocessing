@@ -619,9 +619,8 @@ impl Image {
                 "pixel ({x}, {y}) out of bounds for {w}x{h} image"
             )));
         }
-        let pixels =
-            image_readback(self.entity).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
-        let p = pixels[(y * w + x) as usize];
+        let p = image_get_pixel(self.entity, x, y)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
         Ok(crate::color::PyColor(bevy::prelude::Color::LinearRgba(p)))
     }
 
@@ -1048,12 +1047,9 @@ impl Graphics {
                 self.width, self.height
             )));
         }
-        let pixels =
-            graphics_readback(self.entity).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
-        let p = pixels
-            .get((y * self.width + x) as usize)
-            .ok_or_else(|| PyValueError::new_err("pixel out of bounds"))?;
-        Ok(crate::color::PyColor(bevy::prelude::Color::LinearRgba(*p)))
+        let p = graphics_get_pixel(self.entity, x, y)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
+        Ok(crate::color::PyColor(bevy::prelude::Color::LinearRgba(p)))
     }
 
     /// Write a single pixel (Processing `set`).

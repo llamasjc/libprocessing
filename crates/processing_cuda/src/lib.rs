@@ -103,6 +103,7 @@ pub fn cuda_export(entity: Entity) -> Result<()> {
 
 pub fn cuda_import(entity: Entity, src_device_ptr: u64, byte_size: u64) -> Result<()> {
     app_mut(|app| {
+        processing_render::pixel_cache::clear(app, entity);
         let (texture, texture_format, width, height) = resolve_texture(app, entity)?;
 
         let existing = app.world().get::<CudaImageBuffer>(entity);
@@ -147,6 +148,7 @@ pub fn cuda_import(entity: Entity, src_device_ptr: u64, byte_size: u64) -> Resul
 
 pub fn cuda_write_back(entity: Entity) -> Result<()> {
     app_mut(|app| {
+        processing_render::pixel_cache::clear(app, entity);
         let (texture, _, _, _) = resolve_texture(app, entity)?;
 
         let cuda_buf = app

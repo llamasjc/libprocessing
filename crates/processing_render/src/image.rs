@@ -26,6 +26,7 @@ use bevy::{
 };
 use half::f16;
 
+use crate::pixel_cache::PixelCache;
 use processing_core::config::{Config, ConfigKey};
 use processing_core::error::{ProcessingError, Result};
 
@@ -266,7 +267,7 @@ pub fn readback(
     mut images: ResMut<Assets<bevy::image::Image>>,
     render_device: Res<RenderDevice>,
     render_queue: ResMut<RenderQueue>,
-) -> Result<Vec<LinearRgba>> {
+) -> Result<PixelCache> {
     let p_image = p_images
         .get(entity)
         .map_err(|_| ProcessingError::ImageNotFound)?;
@@ -331,13 +332,12 @@ pub fn readback(
         image.data = Some(data.clone());
     }
 
-    bytes_to_pixels(
-        &data,
-        p_image.texture_format,
-        p_image.size.width,
-        p_image.size.height,
-        p_image.size.width as usize * px_size,
-    )
+    Ok(PixelCache {
+        bytes: data,
+        format: p_image.texture_format,
+        width: p_image.size.width,
+        height: p_image.size.height,
+    })
 }
 
 pub fn update_region_write(
@@ -353,6 +353,7 @@ pub fn update_region_write(
     )>,
     p_images: Query<&Image>,
     mut images: ResMut<Assets<bevy::image::Image>>,
+    mut caches: Query<&mut PixelCache>,
     render_queue: Res<RenderQueue>,
 ) -> Result<()> {
     let p_image = p_images
@@ -388,6 +389,10 @@ pub fn update_region_write(
         },
     );
 
+    if let Ok(mut cache) = caches.get_mut(entity) {
+        cache.write(x, y, width, px_size, &data);
+    }
+
     // Keep the CPU copy in step, so that a later upload of the asset (a new sampler, a resize)
     // does not bring back the old pixels.
     if let Some(cpu) = images
@@ -412,7 +417,7 @@ pub fn update_region_write(
 
 /// Copy tightly packed `region` rows into `dst`, whose rows are `dst_row` bytes long, starting
 /// `x_offset` bytes into row `y`.
-fn copy_region(
+pub(crate) fn copy_region(
     dst: &mut [u8],
     dst_row: usize,
     x_offset: usize,

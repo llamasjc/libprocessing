@@ -12,6 +12,7 @@ pub mod light;
 pub mod material;
 pub mod monitor;
 pub mod particles;
+pub mod pixel_cache;
 pub mod render;
 pub mod shader_property;
 pub mod shader_value;
@@ -108,7 +109,7 @@ impl Plugin for ProcessingRenderPlugin {
         ))
         .add_plugins(ci::CiPlugin);
 
-        app.add_systems(First, (clear_transient_meshes, activate_cameras))
+        app.add_systems(First, (clear_transient_meshes, activate_cameras, pixel_cache::clear_all))
             .add_systems(
                 Update,
                 (
@@ -685,6 +686,34 @@ pub fn graphics_readback_raw(graphics_entity: Entity) -> error::Result<graphics:
     })
 }
 
+/// Read one pixel of the graphics surface. Reading many in a row, with nothing drawn in between,
+/// copies the surface from the GPU only once.
+pub fn graphics_get_pixel(graphics_entity: Entity, x: u32, y: u32) -> error::Result<LinearRgba> {
+    let cached = app_mut(|app| {
+        let world = app.world();
+        let pending = world
+            .get::<crate::render::command::CommandBuffer>(graphics_entity)
+            .is_none_or(|b| !b.commands.is_empty());
+        if pending {
+            return Ok(None);
+        }
+        Ok(world
+            .get::<pixel_cache::PixelCache>(graphics_entity)
+            .map(|cache| cache.get(x, y)))
+    })?;
+    if let Some(pixel) = cached {
+        return pixel;
+    }
+    let raw = graphics_readback_raw(graphics_entity)?;
+    let cache = pixel_cache::PixelCache {
+        bytes: raw.bytes,
+        format: raw.format,
+        width: raw.width,
+        height: raw.height,
+    };
+    cache_and_get(graphics_entity, cache, x, y)
+}
+
 /// Read back pixel data from the graphics surface as LinearRgba.
 pub fn graphics_readback(graphics_entity: Entity) -> error::Result<Vec<LinearRgba>> {
     let raw = graphics_readback_raw(graphics_entity)?;
@@ -1240,6 +1269,7 @@ pub fn image_copy_from(dst: Entity, src: Entity, src_is_graphics: bool) -> error
             .ok_or(error::ProcessingError::ImageNotFound)?
             .handle
             .clone();
+        pixel_cache::clear(app, dst);
         app.sub_app_mut(bevy::render::RenderApp)
             .world_mut()
             .run_system_cached_with(image::blit, (dst_handle, source))
@@ -1249,12 +1279,50 @@ pub fn image_copy_from(dst: Entity, src: Entity, src_is_graphics: bool) -> error
 
 /// Read back image data from GPU to CPU.
 pub fn image_readback(entity: Entity) -> error::Result<Vec<LinearRgba>> {
+    let raw = image_readback_raw(entity)?;
+    let bytes_per_row = raw.width as usize * image::pixel_size(raw.format)?;
+    image::bytes_to_pixels(&raw.bytes, raw.format, raw.width, raw.height, bytes_per_row)
+}
+
+fn image_readback_raw(entity: Entity) -> error::Result<pixel_cache::PixelCache> {
     app_mut(|app| {
         let texture = gpu_image(app, entity)?.texture.clone();
         app.world_mut()
             .run_system_cached_with(image::readback, (entity, texture))
             .unwrap()
     })
+}
+
+/// Read one pixel of an image. Reading many in a row copies the image from the GPU only once.
+pub fn image_get_pixel(entity: Entity, x: u32, y: u32) -> error::Result<LinearRgba> {
+    let size = image_size(entity)?;
+    let cached = app_mut(|app| {
+        Ok(app
+            .world()
+            .get::<pixel_cache::PixelCache>(entity)
+            .filter(|cache| (cache.width, cache.height) == size)
+            .map(|cache| cache.get(x, y)))
+    })?;
+    match cached {
+        Some(pixel) => pixel,
+        None => cache_and_get(entity, image_readback_raw(entity)?, x, y),
+    }
+}
+
+fn cache_and_get(
+    entity: Entity,
+    cache: pixel_cache::PixelCache,
+    x: u32,
+    y: u32,
+) -> error::Result<LinearRgba> {
+    let pixel = cache.get(x, y);
+    app_mut(|app| {
+        if let Ok(mut entity) = app.world_mut().get_entity_mut(entity) {
+            entity.insert(cache);
+        }
+        Ok(())
+    })?;
+    pixel
 }
 
 /// Update an existing image with new pixel data.
