@@ -2,6 +2,7 @@
 //!
 //! It can be created from raw pixel data, loaded from disk, resized, and read back to CPU memory.
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use bevy::{
     asset::{
@@ -310,21 +311,32 @@ pub fn readback(
 
     r.recv().expect("Failed to receive the map_async message");
 
-    let data = buffer_slice.get_mapped_range().to_vec();
-
-    let mut image = images
-        .get_mut(&p_image.handle)
-        .ok_or(ProcessingError::ImageNotFound)?;
-    image.data = Some(data.clone());
+    let data = {
+        let mapped = buffer_slice.get_mapped_range();
+        strip_row_padding(
+            &mapped,
+            p_image.size.width as usize * px_size,
+            padded_bytes_per_row,
+        )
+    };
 
     p_image.readback_buffer.unmap();
+
+    // Refresh the CPU copy without marking the asset as changed. The GPU already has these
+    // pixels, and a new upload would replace anything written to the texture after this read.
+    let image = images
+        .get_mut_untracked(&p_image.handle)
+        .ok_or(ProcessingError::ImageNotFound)?;
+    if image.data.as_ref().is_none_or(|d| d.len() == data.len()) {
+        image.data = Some(data.clone());
+    }
 
     bytes_to_pixels(
         &data,
         p_image.texture_format,
         p_image.size.width,
         p_image.size.height,
-        padded_bytes_per_row,
+        p_image.size.width as usize * px_size,
     )
 }
 
@@ -340,6 +352,7 @@ pub fn update_region_write(
         u32,
     )>,
     p_images: Query<&Image>,
+    mut images: ResMut<Assets<bevy::image::Image>>,
     render_queue: Res<RenderQueue>,
 ) -> Result<()> {
     let p_image = p_images
@@ -375,7 +388,56 @@ pub fn update_region_write(
         },
     );
 
+    // Keep the CPU copy in step, so that a later upload of the asset (a new sampler, a resize)
+    // does not bring back the old pixels.
+    if let Some(cpu) = images
+        .get_mut_untracked(&p_image.handle)
+        .and_then(|image| image.data.as_mut())
+    {
+        let image_row = p_image.size.width as usize * px_size as usize;
+        if cpu.len() == image_row * p_image.size.height as usize {
+            copy_region(
+                cpu,
+                image_row,
+                x as usize * px_size as usize,
+                y as usize,
+                &data,
+                bytes_per_row as usize,
+            );
+        }
+    }
+
     Ok(())
+}
+
+/// Copy tightly packed `region` rows into `dst`, whose rows are `dst_row` bytes long, starting
+/// `x_offset` bytes into row `y`.
+fn copy_region(
+    dst: &mut [u8],
+    dst_row: usize,
+    x_offset: usize,
+    y: usize,
+    region: &[u8],
+    region_row: usize,
+) {
+    if region_row == 0 {
+        return;
+    }
+    for (i, row) in region.chunks_exact(region_row).enumerate() {
+        let start = (y + i) * dst_row + x_offset;
+        dst[start..start + region_row].copy_from_slice(row);
+    }
+}
+
+/// Drop the padding that GPU copies add to the end of each row.
+fn strip_row_padding(data: &[u8], bytes_per_row: usize, padded_bytes_per_row: usize) -> Vec<u8> {
+    if bytes_per_row == padded_bytes_per_row {
+        return data.to_vec();
+    }
+    data.chunks_exact(padded_bytes_per_row)
+        .flat_map(|row| &row[..bytes_per_row])
+        .copied()
+        .collect()
 }
 
 pub fn prepare_update_region(
@@ -436,12 +498,19 @@ pub fn pixel_size(format: TextureFormat) -> Result<usize> {
     }
 }
 
-/// Convert LinearRgba pixels to raw bytes in the specified texture format.
+/// Linear value of every sRGB-encoded byte.
+static SRGB_TO_LINEAR: LazyLock<[f32; 256]> =
+    LazyLock::new(|| std::array::from_fn(|i| Srgba::gamma_function(i as f32 / 255.0)));
+
+/// Convert LinearRgba pixels to raw bytes in the specified texture format. The bytes of an sRGB
+/// format are sRGB-encoded, as the GPU expects.
 pub fn pixels_to_bytes(pixels: &[LinearRgba], format: TextureFormat) -> Result<Vec<u8>> {
     match format {
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
-            Ok(pixels.iter().flat_map(|p| p.to_u8_array()).collect())
-        }
+        TextureFormat::Rgba8Unorm => Ok(pixels.iter().flat_map(|p| p.to_u8_array()).collect()),
+        TextureFormat::Rgba8UnormSrgb => Ok(pixels
+            .iter()
+            .flat_map(|p| Srgba::from(*p).to_u8_array())
+            .collect()),
         TextureFormat::Rgba16Float => Ok(pixels
             .iter()
             .flat_map(|p| {
@@ -474,7 +543,8 @@ pub fn pixels_to_bytes(pixels: &[LinearRgba], format: TextureFormat) -> Result<V
     }
 }
 
-/// Convert raw bytes to LinearRgba pixels based on the texture format.
+/// Convert raw bytes to LinearRgba pixels based on the texture format. The bytes of an sRGB
+/// format are decoded to linear values.
 /// Handles row padding, data should come from a GPU texture readback with proper alignment.
 pub fn bytes_to_pixels(
     data: &[u8],
@@ -487,7 +557,25 @@ pub fn bytes_to_pixels(
     let bytes_per_row = width as usize * px_size;
 
     let pixels = match format {
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => data
+        TextureFormat::Rgba8UnormSrgb => {
+            let to_linear = &*SRGB_TO_LINEAR;
+            let mut pixels = Vec::with_capacity(width as usize * height as usize);
+            for row in data
+                .chunks_exact(padded_bytes_per_row)
+                .take(height as usize)
+            {
+                pixels.extend(row[..bytes_per_row].as_chunks::<4>().0.iter().map(
+                    |&[r, g, b, a]| LinearRgba {
+                        red: to_linear[r as usize],
+                        green: to_linear[g as usize],
+                        blue: to_linear[b as usize],
+                        alpha: a as f32 / 255.0,
+                    },
+                ));
+            }
+            pixels
+        }
+        TextureFormat::Rgba8Unorm => data
             .chunks_exact(padded_bytes_per_row)
             .take(height as usize)
             .flat_map(|row| {
@@ -606,4 +694,43 @@ pub fn gpu_image(app: &mut App, entity: Entity) -> Result<&GpuImage> {
         .get(&handle)
         .ok_or(ProcessingError::ImageNotFound)?;
     Ok(gpu_image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srgb_bytes_decode_to_linear() {
+        let px =
+            bytes_to_pixels(&[200, 100, 50, 128], TextureFormat::Rgba8UnormSrgb, 1, 1, 4).unwrap();
+        assert_eq!(Srgba::from(px[0]).to_u8_array(), [200, 100, 50, 128]);
+        assert!((px[0].red - 0.5776).abs() < 1e-3);
+
+        let px = bytes_to_pixels(&[200, 100, 50, 128], TextureFormat::Rgba8Unorm, 1, 1, 4).unwrap();
+        assert_eq!(px[0].to_u8_array(), [200, 100, 50, 128]);
+    }
+
+    #[test]
+    fn srgb_bytes_round_trip() {
+        let bytes: Vec<u8> = (0..=255u8).flat_map(|v| [v, 255 - v, v, v]).collect();
+        for format in [TextureFormat::Rgba8Unorm, TextureFormat::Rgba8UnormSrgb] {
+            let px = bytes_to_pixels(&bytes, format, 256, 1, 1024).unwrap();
+            assert_eq!(pixels_to_bytes(&px, format).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn row_padding_is_dropped() {
+        let padded = [1, 2, 0, 0, 3, 4, 0, 0];
+        assert_eq!(strip_row_padding(&padded, 2, 4), [1, 2, 3, 4]);
+        assert_eq!(strip_row_padding(&padded, 4, 4), padded);
+    }
+
+    #[test]
+    fn region_lands_in_place() {
+        let mut dst = vec![0u8; 12];
+        copy_region(&mut dst, 4, 1, 1, &[1, 2, 3, 4], 2);
+        assert_eq!(dst, [0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4, 0]);
+    }
 }
