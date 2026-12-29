@@ -78,6 +78,10 @@ name = "py_gltf_load"
 python = "gltf_load.py"
 
 [[case]]
+name = "py_image_pixels"
+python = "image_pixels.py"
+
+[[case]]
 name = "py_lights"
 python = "lights.py"
 
