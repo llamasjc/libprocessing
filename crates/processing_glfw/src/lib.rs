@@ -275,6 +275,10 @@ impl GlfwContext {
         height: u32,
         transparent: bool,
     ) -> Result<Entity> {
+        // setup() may ask for the screen's size, before any event is read
+        if MONITORS_CHANGED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.sync_monitors();
+        }
         let (scale_factor, _) = self.windows[idx].window.get_content_scale();
 
         #[cfg(target_os = "macos")]

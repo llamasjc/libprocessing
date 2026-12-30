@@ -840,6 +840,21 @@ impl Drop for Graphics {
 }
 
 impl Graphics {
+    /// The canvas size now: `width` and `height` are what it was made with, and a window can be
+    /// resized since.
+    pub(crate) fn current_size(&self) -> PyResult<(u32, u32)> {
+        let entity = self.surface.entity;
+        let size = |now: ::processing::prelude::error::Result<u32>, made: u32| match now {
+            Ok(0) => Ok(made),
+            Ok(now) => Ok(now),
+            Err(e) => Err(PyRuntimeError::new_err(format!("{e}"))),
+        };
+        Ok((
+            size(surface_width(entity), self.width)?,
+            size(surface_height(entity), self.height)?,
+        ))
+    }
+
     /// Create an offscreen graphics buffer in the already-running app (no window,
     /// no `init`). Backs `create_graphics()` / `new_offscreen()`. The caller must
     /// ensure the app exists (i.e. `size()` was called first).
@@ -1041,10 +1056,10 @@ impl Graphics {
 
     /// Read a single pixel as a `Color` (Processing `get`).
     pub fn get(&self, x: u32, y: u32) -> PyResult<crate::color::PyColor> {
-        if x >= self.width || y >= self.height {
+        let (width, height) = self.current_size()?;
+        if x >= width || y >= height {
             return Err(PyValueError::new_err(format!(
-                "pixel ({x}, {y}) out of bounds for {}x{} canvas",
-                self.width, self.height
+                "pixel ({x}, {y}) out of bounds for {width}x{height} canvas"
             )));
         }
         let p = graphics_get_pixel(self.entity, x, y)
@@ -2389,7 +2404,8 @@ impl Graphics {
             graphics_flush(g).map_err(rt_err)?;
         }
         let sr = normalize_src_rect(src_entity, src_rect)?;
-        let dr = normalize_rect(dst_rect, self.width as f32, self.height as f32);
+        let (width, height) = self.current_size()?;
+        let dr = normalize_rect(dst_rect, width as f32, height as f32);
         composite_apply(self.entity, src_entity, code, sr, dr, opacity)
     }
 
@@ -2408,7 +2424,8 @@ impl Graphics {
             graphics_flush(g).map_err(rt_err)?;
         }
         let sr = normalize_src_rect(src_entity, src_rect)?;
-        let dr = normalize_rect(dst_rect, self.width as f32, self.height as f32);
+        let (width, height) = self.current_size()?;
+        let dr = normalize_rect(dst_rect, width as f32, height as f32);
         composite_apply(self.entity, src_entity, COMPOSITE_MODE_REPLACE, sr, dr, 1.0)
     }
 
@@ -2672,22 +2689,22 @@ impl Graphics {
 
     #[getter]
     fn mouse_x(&self) -> PyResult<f32> {
-        input::mouse_x(self.surface.entity, self.width)
+        input::mouse_x(self.surface.entity, self.current_size()?.0)
     }
 
     #[getter]
     fn mouse_y(&self) -> PyResult<f32> {
-        input::mouse_y(self.surface.entity, self.height)
+        input::mouse_y(self.surface.entity, self.current_size()?.1)
     }
 
     #[getter]
     fn pmouse_x(&self) -> PyResult<f32> {
-        input::pmouse_x(self.surface.entity, self.width)
+        input::pmouse_x(self.surface.entity, self.current_size()?.0)
     }
 
     #[getter]
     fn pmouse_y(&self) -> PyResult<f32> {
-        input::pmouse_y(self.surface.entity, self.height)
+        input::pmouse_y(self.surface.entity, self.current_size()?.1)
     }
 
     #[getter]

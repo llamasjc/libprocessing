@@ -67,6 +67,9 @@ pub fn create_point(
         .id())
 }
 
+/// Just under a right angle.
+const MAX_SPOT_ANGLE: f32 = 1.55;
+
 pub fn create_spot(
     In((entity, color, intensity, range, radius, inner_angle, outer_angle)): In<(
         Entity,
@@ -83,6 +86,9 @@ pub fn create_spot(
     let layer = graphics
         .get(entity)
         .map_err(|_| ProcessingError::GraphicsNotFound)?;
+    // Processing's examples ask for PI/2, at which Bevy's spot light stops lighting anything.
+    let outer_angle = outer_angle.min(MAX_SPOT_ANGLE);
+    let inner_angle = inner_angle.min(outer_angle);
     Ok(commands
         .spawn((
             SpotLight {

@@ -45,6 +45,11 @@ fn create_app(config: Config) -> App {
             synchronous_pipeline_compilation: std::env::var_os("PROCESSING_ASYNC_SHADERS").is_none(),
             ..default()
         })
+        // sketches load pictures by full path too; without this they come out as one white pixel
+        .set(AssetPlugin {
+            unapproved_path_mode: bevy::asset::UnapprovedPathMode::Allow,
+            ..default()
+        })
         .disable::<bevy::winit::WinitPlugin>()
         .disable::<bevy::log::LogPlugin>()
         // stays off: with it, RenderApp can't be reached and pixel readback panics

@@ -135,7 +135,7 @@ impl MaterialKey {
                 emissive,
                 base_color_texture,
                 uv_transform,
-                ..
+                blend_state,
             } => {
                 let base_color = Color::srgba(
                     albedo[0] as f32 / 255.0,
@@ -157,6 +157,11 @@ impl MaterialKey {
                     ),
                     base_color_texture: base_color_texture.clone(),
                     uv_transform: *uv_transform,
+                    alpha_mode: if blend_state.is_some() || albedo[3] < 255 {
+                        AlphaMode::Blend
+                    } else {
+                        AlphaMode::Opaque
+                    },
                     ..default()
                 }
             }

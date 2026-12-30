@@ -18,6 +18,11 @@ fn main() {
         .expect("Unable to generate bindings")
         .write_to_file(&output_file);
 
+    // Otherwise a program linked with the library looks for it where it was built.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libprocessing.dylib");
+    }
+
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!(

@@ -2,6 +2,7 @@ pub mod command;
 pub mod filter;
 pub mod material;
 pub mod mesh_builder;
+mod outline;
 pub mod primitive;
 pub mod style;
 pub mod transform;
@@ -32,6 +33,7 @@ use crate::{
     Flush,
     geometry::Geometry,
     gltf::GltfNodeTransform,
+    graphics::{ProcessingProjection, SurfaceSize},
     image::Image,
     material::ProcessingMaterial,
     material::custom::CustomMaterial,
@@ -42,6 +44,9 @@ use crate::{
 
 pub(crate) const BATCH_INDEX_STEP: f32 = 0.001;
 
+/// Sort bias of a background, below that of any shape.
+const BACKGROUND_BIAS: f32 = -1.0e6;
+
 #[derive(Component)]
 #[relationship(relationship_target = TransientMeshes)]
 pub struct BelongsToGraphics(pub Entity);
@@ -49,6 +54,43 @@ pub struct BelongsToGraphics(pub Entity);
 #[derive(Component, Default)]
 #[relationship_target(relationship = BelongsToGraphics, linked_spawn)]
 pub struct TransientMeshes(Vec<Entity>);
+
+/// The whole transform of a mesh whose [`Transform`] can't hold it: a position, a turn and a scale
+/// have no room for a shear, nor for a stretch of something already turned.
+#[derive(Component)]
+pub struct FullTransform(Affine3A);
+
+/// Puts each [`FullTransform`] in place, after Bevy has worked out the others.
+pub fn apply_full_transforms(mut meshes: Query<(&FullTransform, &mut GlobalTransform)>) {
+    for (full, mut global) in &mut meshes {
+        *global = GlobalTransform::from(full.0);
+    }
+}
+
+/// `transform` moved by `z_offset`, plus the [`FullTransform`] if a `Transform` can't hold it.
+fn place(mut transform: Affine3A, z_offset: f32) -> (Transform, Option<FullTransform>) {
+    transform.translation.z += z_offset;
+    let m = transform.matrix3;
+    let square = |a: Vec3A, b: Vec3A| a.dot(b).abs() <= 1e-4 * a.length() * b.length();
+    let flat = m.determinant() == 0.0;
+    if !flat
+        && square(m.x_axis, m.y_axis)
+        && square(m.x_axis, m.z_axis)
+        && square(m.y_axis, m.z_axis)
+    {
+        let (scale, rotation, translation) = transform.to_scale_rotation_translation();
+        return (
+            Transform {
+                translation,
+                rotation,
+                scale,
+            },
+            None,
+        );
+    }
+    let at = Transform::from_translation(transform.translation.into());
+    (at, Some(FullTransform(transform)))
+}
 
 #[derive(SystemParam)]
 pub struct RenderResources<'w, 's> {
@@ -73,10 +115,11 @@ struct BatchState {
     /// other way (a mode's own perspective, say). Without it a shape drawn
     /// later in another batch hides behind one drawn earlier.
     z_dir: f32,
+    view: outline::View,
 }
 
 impl BatchState {
-    fn new(graphics_entity: Entity, render_layers: RenderLayers) -> Self {
+    fn new(graphics_entity: Entity, render_layers: RenderLayers, view: outline::View) -> Self {
         Self {
             current_mesh: None,
             material_key: None,
@@ -86,6 +129,7 @@ impl BatchState {
             graphics_entity,
             clip_rect: None,
             z_dir: -1.0,
+            view,
         }
     }
 }
@@ -150,6 +194,7 @@ pub fn flush_draw_commands(
             &RenderLayers,
             &Projection,
             &Transform,
+            &SurfaceSize,
         ),
         With<Flush>,
     >,
@@ -169,8 +214,15 @@ pub fn flush_draw_commands(
         )>,
     >,
 ) {
-    for (graphics_entity, mut cmd_buffer, mut state, render_layers, projection, camera_transform) in
-        graphics.iter_mut()
+    for (
+        graphics_entity,
+        mut cmd_buffer,
+        mut state,
+        render_layers,
+        projection,
+        camera_transform,
+        size,
+    ) in graphics.iter_mut()
     {
         for (raster_entity, raster_layers) in p_raster_draws.iter() {
             if raster_layers.intersects(render_layers) {
@@ -184,7 +236,14 @@ pub fn flush_draw_commands(
         let view_from_world = camera_transform.to_matrix().inverse();
         let world_from_clip = (clip_from_view * view_from_world).inverse();
         let draw_commands = std::mem::take(&mut cmd_buffer.commands);
-        let mut batch = BatchState::new(graphics_entity, render_layers.clone());
+        let view = outline::View {
+            clip_from_view,
+            world_from_view: camera_transform.compute_affine(),
+            size: Vec2::new(size.0 as f32, size.1 as f32),
+            flat: matches!(projection, Projection::Custom(p)
+                if p.get::<ProcessingProjection>().is_some_and(|p| !p.fixed)),
+        };
+        let mut batch = BatchState::new(graphics_entity, render_layers.clone(), view);
         // nearer is a larger depth here (reverse z): later batches go the way
         // that makes them nearer for this camera
         let depth_at = |z: f32| {
@@ -195,7 +254,26 @@ pub fn flush_draw_commands(
             batch.z_dir = 1.0;
         }
 
-        for cmd in draw_commands {
+        // A background covers all that was drawn before it, so none of that is drawn. (Left in, it
+        // would show: a background is always the farthest thing in the scene.)
+        let covered = draw_commands
+            .iter()
+            .rposition(|cmd| match cmd {
+                DrawCommand::BackgroundColor(_) => true,
+                DrawCommand::BackgroundImage(entity) => p_images.contains(*entity),
+                _ => false,
+            })
+            .unwrap_or(0);
+
+        for (i, cmd) in draw_commands.into_iter().enumerate() {
+            if i < covered && cmd.draws() {
+                match cmd {
+                    DrawCommand::EndShape { .. } => state.shape_builder = None,
+                    DrawCommand::Text { .. } => state.style.text_glyph_colors = None,
+                    _ => {}
+                }
+                continue;
+            }
             match cmd {
                 DrawCommand::Fill(color) => {
                     state.style.fill = Fill::Color(color);
@@ -682,7 +760,7 @@ pub fn flush_draw_commands(
                         sb.end_contour();
                     }
                 }
-                DrawCommand::EndShape { close: _ }
+                DrawCommand::EndShape { close }
                     if state
                         .shape_builder
                         .as_ref()
@@ -694,7 +772,16 @@ pub fn flush_draw_commands(
                             &mut res,
                             &mut batch,
                             &state,
-                            |mesh, color| crate::render::primitive::shape::build_full_fill(mesh, &sb, color),
+                            |mesh, color| {
+                                crate::render::primitive::shape::build_full_fill(mesh, &sb, color)
+                            },
+                            &p_material_handles,
+                        );
+                        add_outline(
+                            &mut res,
+                            &mut batch,
+                            &state,
+                            || outline::shape_edges(&sb, close),
                             &p_material_handles,
                         );
                     }
@@ -901,9 +988,15 @@ pub fn flush_draw_commands(
                         // CppMode: an opaque background goes in the opaque pass. With a blend
                         // state it lands in the transparent pass, sorts last (it is nearest)
                         // and REPLACE wipes every transparent mesh drawn that frame.
-                        blend_state: if color.alpha() < 1.0 { Some(BlendState::REPLACE) } else { None },
+                        blend_state: if color.alpha() < 1.0 {
+                            Some(BlendState::REPLACE)
+                        } else {
+                            None
+                        },
                     };
-                    let material_handle = material_key.to_material(&mut res.materials);
+                    // a see-through one is sorted with the other see-through shapes: before them all
+                    let material_handle =
+                        material_key.to_material_biased(&mut res.materials, BACKGROUND_BIAS);
 
                     res.commands.spawn((
                         Mesh3d(mesh_handle),
@@ -932,7 +1025,8 @@ pub fn flush_draw_commands(
                         uv_transform: Affine2::IDENTITY,
                         blend_state: Some(BlendState::REPLACE),
                     };
-                    let material_handle = material_key.to_material(&mut res.materials);
+                    let material_handle =
+                        material_key.to_material_biased(&mut res.materials, BACKGROUND_BIAS);
 
                     res.commands.spawn((
                         Mesh3d(mesh_handle),
@@ -1012,24 +1106,26 @@ pub fn flush_draw_commands(
                     flush_batch(&mut res, &mut batch, &p_material_handles);
 
                     let z_offset = batch.z_dir * (batch.draw_index as f32 * BATCH_INDEX_STEP);
-                    let mut transform = state.transform.to_bevy_transform();
+                    let mut transform = state.transform.current();
 
                     // if the "source" geometry was parented in a gltf scene, we need to make sure that
                     // we apply the parent transform here to ensure the correct final transform
                     // TODO: think about how hierarchies should work, especially for retained
                     if let Some(nt) = node_transform {
-                        transform =
-                            Transform::from_matrix(transform.to_matrix() * nt.0.to_matrix());
+                        transform *= nt.0.compute_affine();
                     }
-                    transform.translation.z += z_offset;
+                    let (transform, full) = place(transform, z_offset);
 
-                    res.commands.spawn((
+                    let mut entity = res.commands.spawn((
                         Mesh3d(geometry.handle.clone()),
                         UntypedMaterial(material_handle),
                         BelongsToGraphics(batch.graphics_entity),
                         transform,
                         batch.render_layers.clone(),
                     ));
+                    if let Some(full) = full {
+                        entity.insert(full);
+                    }
 
                     batch.draw_index += 1;
                 }
@@ -1237,6 +1333,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         box_mesh(width, height, depth),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1250,6 +1347,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         sphere_mesh(radius, sectors, stacks),
+                        |mesh| outline::sphere_edges(mesh, radius, sectors, stacks),
                         &p_material_handles,
                     );
                 }
@@ -1263,6 +1361,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         cylinder_mesh(radius, height, detail),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1276,6 +1375,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         cone_mesh(radius, height, detail),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1290,6 +1390,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         torus_mesh(radius, tube_radius, major_segments, minor_segments),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1299,6 +1400,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         plane_mesh(width, height),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1312,6 +1414,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         capsule_mesh(radius, length, detail),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1326,6 +1429,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         conical_frustum_mesh(radius_top, radius_bottom, height, detail),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1335,6 +1439,7 @@ pub fn flush_draw_commands(
                         &mut batch,
                         &state,
                         tetrahedron_mesh(radius),
+                        |mesh| outline::mesh_edges(mesh, false),
                         &p_material_handles,
                     );
                 }
@@ -1508,12 +1613,7 @@ fn spawn_mesh(
 
     let mesh_handle = res.meshes.add(mesh);
 
-    let (scale, rotation, translation) = batch.transform.to_scale_rotation_translation();
-    let transform = Transform {
-        translation: translation + Vec3::new(0.0, 0.0, z_offset),
-        rotation,
-        scale,
-    };
+    let (transform, full) = place(batch.transform, z_offset);
 
     let material_handle = match key {
         MaterialKey::Custom {
@@ -1526,16 +1626,23 @@ fn spawn_mesh(
             };
             clone_custom_material_with_blend(&mut res.custom_materials, &untyped.0, *blend_state)
         }
-        _ => key.to_material_clipped(&mut res.materials, batch.draw_index as f32 * BATCH_INDEX_STEP * 2.0, batch.clip_rect),
+        _ => key.to_material_clipped(
+            &mut res.materials,
+            batch.draw_index as f32 * BATCH_INDEX_STEP * 2.0,
+            batch.clip_rect,
+        ),
     };
 
-    res.commands.spawn((
+    let mut entity = res.commands.spawn((
         Mesh3d(mesh_handle),
         UntypedMaterial(material_handle),
         BelongsToGraphics(batch.graphics_entity),
         transform,
         batch.render_layers.clone(),
     ));
+    if let Some(full) = full {
+        entity.insert(full);
+    }
 }
 
 fn needs_batch(batch: &BatchState, state: &RenderState, material_key: &MaterialKey) -> bool {
@@ -1665,8 +1772,13 @@ fn add_fill(
         start_batch(res, batch, state, material_key, material_handles);
     }
 
+    // a lit material holds the fill color itself, and is multiplied by that of the vertices
+    let vertex_color = match batch.material_key {
+        Some(MaterialKey::Pbr { .. }) => Color::WHITE,
+        _ => color,
+    };
     if let Some(ref mut mesh) = batch.current_mesh {
-        tessellate(mesh, color);
+        tessellate(mesh, vertex_color);
     }
 }
 
@@ -1718,19 +1830,83 @@ fn flush_batch(
     batch.material_key = None;
 }
 
+/// `edges` finds the edges to outline, if there is a stroke.
 fn add_shape3d(
     res: &mut RenderResources,
     batch: &mut BatchState,
     state: &RenderState,
     mesh: Mesh,
+    edges: impl FnOnce(&Mesh) -> Vec<outline::Edge>,
     material_handles: &Query<&UntypedMaterial>,
 ) {
-    use bevy::pbr::wireframe::{Wireframe, WireframeColor, WireframeLineWidth, WireframeTopology};
-
     flush_batch(res, batch, material_handles);
 
+    let edges = state
+        .style
+        .stroke_color
+        .map(|_| edges(&mesh));
+    if let Some(fill_color) = state.style.fill.color() {
+        add_solid(res, batch, state, mesh, fill_color, material_handles);
+    }
+    if let Some(edges) = edges {
+        add_outline(res, batch, state, || edges, material_handles);
+    }
+}
+
+/// The edges of a 3D shape, in front of its faces.
+fn add_outline(
+    res: &mut RenderResources,
+    batch: &mut BatchState,
+    state: &RenderState,
+    edges: impl FnOnce() -> Vec<outline::Edge>,
+    material_handles: &Query<&UntypedMaterial>,
+) {
+    let Some(color) = state.style.stroke_color else {
+        return;
+    };
+    let weight = state.style.stroke_weight;
+    flush_batch(res, batch, material_handles);
+    if weight.is_nan() || weight <= 0.0 {
+        return;
+    }
+    let edges = edges();
+    if edges.is_empty() {
+        return;
+    }
+
+    let mut transform = state.transform.current();
+    transform.translation.z += batch.z_dir * (batch.draw_index as f32 * BATCH_INDEX_STEP);
+    let mesh = outline::outline_mesh(&edges, transform, &batch.view, weight, color);
+    let key = MaterialKey::Color {
+        transparent: color.alpha() < 1.0,
+        background_image: None,
+        uv_transform: Affine2::IDENTITY,
+        blend_state: state.style.blend_state,
+    };
+    let material = key.to_material_clipped(
+        &mut res.materials,
+        batch.draw_index as f32 * BATCH_INDEX_STEP * 2.0,
+        state.style.clip_rect,
+    );
+    res.commands.spawn((
+        Mesh3d(res.meshes.add(mesh)),
+        UntypedMaterial(material),
+        BelongsToGraphics(batch.graphics_entity),
+        Transform::from_matrix(batch.view.world_from_view.into()),
+        batch.render_layers.clone(),
+    ));
+    batch.draw_index += 1;
+}
+
+fn add_solid(
+    res: &mut RenderResources,
+    batch: &mut BatchState,
+    state: &RenderState,
+    mesh: Mesh,
+    fill_color: Color,
+    material_handles: &Query<&UntypedMaterial>,
+) {
     let mesh_handle = res.meshes.add(mesh);
-    let fill_color = state.style.fill.color().unwrap_or(Color::WHITE);
     let material_handle = match &state.style.material_key {
         MaterialKey::Custom { entity, .. } => {
             let Some(untyped) = material_handles.get(*entity).ok() else {
@@ -1746,12 +1922,12 @@ fn add_shape3d(
         // TODO: in 2d, we use vertex colors. `to_material` becomes complicated if we also encode
         // a base color in the material, so for simplicity we just create a new material here
         // that is unlit and uses the fill color as the base color
-        MaterialKey::Color { transparent, .. } => {
+        MaterialKey::Color { .. } => {
             let base = StandardMaterial {
                 base_color: fill_color,
                 unlit: true,
                 cull_mode: None,
-                alpha_mode: if state.style.blend_state.is_some() || *transparent {
+                alpha_mode: if state.style.blend_state.is_some() || fill_color.alpha() < 1.0 {
                     AlphaMode::Blend
                 } else {
                     AlphaMode::Opaque
@@ -1778,8 +1954,7 @@ fn add_shape3d(
     };
 
     let z_offset = batch.z_dir * (batch.draw_index as f32 * BATCH_INDEX_STEP);
-    let mut transform = state.transform.to_bevy_transform();
-    transform.translation.z += z_offset;
+    let (transform, full) = place(state.transform.current(), z_offset);
 
     let mut entity = res.commands.spawn((
         Mesh3d(mesh_handle),
@@ -1789,17 +1964,8 @@ fn add_shape3d(
         batch.render_layers.clone(),
     ));
 
-    if let Some(stroke_color) = state.style.stroke_color {
-        entity.insert((
-            Wireframe,
-            WireframeColor {
-                color: stroke_color,
-            },
-            WireframeLineWidth {
-                width: state.style.stroke_weight,
-            },
-            WireframeTopology::Quads,
-        ));
+    if let Some(full) = full {
+        entity.insert(full);
     }
 
     batch.draw_index += 1;
@@ -1852,4 +2018,32 @@ fn create_ndc_background_quad(world_from_clip: Mat4, color: Color, with_uvs: boo
     mesh.insert_indices(Indices::U32(indices));
 
     mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transform_is_kept_whole() {
+        let turned =
+            Affine3A::from_rotation_z(0.7) * Affine3A::from_scale(Vec3::new(2.0, 3.0, 1.0));
+        assert!(place(turned, 0.0).1.is_none());
+        assert!(
+            place(Affine3A::from_scale(Vec3::new(-1.0, 1.0, 1.0)), 0.0)
+                .1
+                .is_none()
+        );
+
+        let stretched =
+            Affine3A::from_scale(Vec3::new(2.0, 1.0, 1.0)) * Affine3A::from_rotation_z(0.7);
+        for skewed in [stretched, transform::shear_x(0.5), transform::shear_y(-0.5)] {
+            let full = place(skewed, -0.5)
+                .1
+                .expect("a Transform can't hold a shear")
+                .0;
+            assert_eq!(full.matrix3, skewed.matrix3);
+            assert_eq!(full.translation.z, -0.5);
+        }
+    }
 }

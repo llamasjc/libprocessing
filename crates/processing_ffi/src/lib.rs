@@ -1658,6 +1658,14 @@ pub extern "C" fn processing_image_resize(image_id: u64, new_width: u32, new_hei
     error::check(|| image_resize(image_entity, new_size));
 }
 
+/// Free an image. Without this, a sketch that makes a new image every frame runs out of memory.
+/// Shapes already drawn with it in this frame keep it until they are on the canvas.
+#[unsafe(no_mangle)]
+pub extern "C" fn processing_image_destroy(image_id: u64) {
+    error::clear_error();
+    error::check(|| image_destroy(Entity::from_bits(image_id)));
+}
+
 /// Load pixels from an image into a caller-provided buffer.
 ///
 /// # Safety

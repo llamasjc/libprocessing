@@ -1,6 +1,7 @@
 #![allow(clippy::module_inception)]
 
 pub mod camera;
+mod canvas_textures;
 pub mod ci;
 pub mod color;
 pub mod compute;
@@ -66,7 +67,6 @@ use processing_core::error;
 
 use crate::geometry::{AttributeFormat, AttributeValue};
 use crate::graphics::flush;
-use crate::image::gpu_image;
 use crate::render::command::DrawCommand;
 
 #[derive(Component)]
@@ -93,11 +93,11 @@ impl Plugin for ProcessingRenderPlugin {
         app.add_plugins((
             image::ImagePlugin,
             graphics::GraphicsPlugin,
+            canvas_textures::CanvasTexturesPlugin,
             surface::SurfacePlugin,
             geometry::GeometryPlugin,
             light::LightPlugin,
             material::ProcessingMaterialPlugin,
-            bevy::pbr::wireframe::WireframePlugin::default(),
             material::custom::CustomMaterialPlugin,
             compute::ComputePlugin,
             particles::ParticlesPlugin,
@@ -109,18 +109,32 @@ impl Plugin for ProcessingRenderPlugin {
         ))
         .add_plugins(ci::CiPlugin);
 
-        app.add_systems(First, (clear_transient_meshes, activate_cameras, pixel_cache::clear_all))
-            .add_systems(
-                Update,
-                (
-                    flush_draw_commands,
-                    add_processing_materials,
-                    add_custom_materials,
-                    particles::material::add_particles_materials,
-                )
-                    .chain()
-                    .before(AssetEventSystems),
-            );
+        app.add_systems(
+            First,
+            (
+                clear_transient_meshes,
+                activate_cameras,
+                pixel_cache::clear_all,
+            ),
+        )
+        .add_systems(
+            Update,
+            (
+                flush_draw_commands,
+                image::free_discarded,
+                add_processing_materials,
+                add_custom_materials,
+                particles::material::add_particles_materials,
+            )
+                .chain()
+                .before(AssetEventSystems),
+        )
+        .add_systems(
+            PostUpdate,
+            render::apply_full_transforms
+                .after(TransformSystems::Propagate)
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+        );
     }
 }
 
@@ -728,9 +742,23 @@ pub fn graphics_readback(graphics_entity: Entity) -> error::Result<Vec<LinearRgb
     )
 }
 
+/// Puts the shapes drawn so far on the canvas, if there are any, so that pixels written next go
+/// over them and not under.
+fn flush_drawn(app: &mut App, graphics_entity: Entity) -> error::Result<()> {
+    let drawn = app
+        .world()
+        .get::<crate::render::command::CommandBuffer>(graphics_entity)
+        .is_some_and(|buffer| buffer.commands.iter().any(DrawCommand::draws));
+    if drawn {
+        graphics::flush(app, graphics_entity)?;
+    }
+    Ok(())
+}
+
 /// Update the graphics surface with new pixel data.
 pub fn graphics_update(graphics_entity: Entity, pixels: &[LinearRgba]) -> error::Result<()> {
     app_mut(|app| {
+        flush_drawn(app, graphics_entity)?;
         let vt = graphics::view_target(app, graphics_entity)?;
         let texture = vt.main_texture().clone();
         let world = app.world_mut();
@@ -773,6 +801,7 @@ pub fn graphics_update_region(
     pixels: &[LinearRgba],
 ) -> error::Result<()> {
     app_mut(|app| {
+        flush_drawn(app, graphics_entity)?;
         let vt = graphics::view_target(app, graphics_entity)?;
         let texture = vt.main_texture().clone();
         let world = app.world_mut();
@@ -1225,11 +1254,13 @@ pub async fn image_load(path: &str) -> error::Result<Entity> {
     })
 }
 
-/// Resize an existing image to new size.
+/// Scale an existing image to a new size. A width or height of 0 keeps the proportions.
 pub fn image_resize(entity: Entity, new_size: Extent3d) -> error::Result<()> {
+    let pixels = image_readback(entity)?;
     app_mut(|app| {
+        pixel_cache::clear(app, entity);
         app.world_mut()
-            .run_system_cached_with(image::resize, (entity, new_size))
+            .run_system_cached_with(image::resize, (entity, new_size, pixels))
             .unwrap()
     })
 }
@@ -1286,7 +1317,7 @@ pub fn image_readback(entity: Entity) -> error::Result<Vec<LinearRgba>> {
 
 fn image_readback_raw(entity: Entity) -> error::Result<pixel_cache::PixelCache> {
     app_mut(|app| {
-        let texture = gpu_image(app, entity)?.texture.clone();
+        let texture = image::current_texture(app, entity)?;
         app.world_mut()
             .run_system_cached_with(image::readback, (entity, texture))
             .unwrap()
@@ -1328,7 +1359,7 @@ fn cache_and_get(
 /// Update an existing image with new pixel data.
 pub fn image_update(entity: Entity, pixels: &[LinearRgba]) -> error::Result<()> {
     app_mut(|app| {
-        let texture = gpu_image(app, entity)?.texture.clone();
+        let texture = image::current_texture(app, entity)?;
         let world = app.world_mut();
         let size = world
             .get::<image::Image>(entity)
@@ -1358,10 +1389,7 @@ pub fn image_update(entity: Entity, pixels: &[LinearRgba]) -> error::Result<()> 
 /// format.
 pub fn image_update_raw(entity: Entity, data: &[u8]) -> error::Result<()> {
     app_mut(|app| {
-        if gpu_image(app, entity).is_err() && app.world().get::<image::Image>(entity).is_some() {
-            app.update();
-        }
-        let texture = gpu_image(app, entity)?.texture.clone();
+        let texture = image::current_texture(app, entity)?;
         let world = app.world_mut();
         let (size, texture_format) = {
             let p_image = world
@@ -1408,7 +1436,7 @@ pub fn image_update_region(
     pixels: &[LinearRgba],
 ) -> error::Result<()> {
     app_mut(|app| {
-        let texture = gpu_image(app, entity)?.texture.clone();
+        let texture = image::current_texture(app, entity)?;
         let world = app.world_mut();
         let (data, px_size) = image::prepare_update_region(world, entity, width, height, pixels)?;
         world

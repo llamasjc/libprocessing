@@ -760,6 +760,49 @@ pub enum DrawCommand {
     },
 }
 
+impl DrawCommand {
+    /// Whether this needs the image `entity` when it is drawn.
+    pub fn uses_image(&self, entity: Entity) -> bool {
+        match self {
+            Self::BackgroundImage(image) | Self::Texture(image) => *image == entity,
+            Self::Image { entity: image, .. } => *image == entity,
+            _ => false,
+        }
+    }
+
+    /// Whether this puts something on the canvas, rather than setting how later shapes are drawn.
+    pub fn draws(&self) -> bool {
+        matches!(
+            self,
+            Self::BackgroundColor(_)
+                | Self::BackgroundImage(_)
+                | Self::Rect { .. }
+                | Self::Ellipse { .. }
+                | Self::Line { .. }
+                | Self::Triangle { .. }
+                | Self::Quad { .. }
+                | Self::Point { .. }
+                | Self::Arc { .. }
+                | Self::Bezier { .. }
+                | Self::Curve { .. }
+                | Self::EndShape { .. }
+                | Self::Image { .. }
+                | Self::Geometry(_)
+                | Self::Particles { .. }
+                | Self::Box { .. }
+                | Self::Sphere { .. }
+                | Self::Cylinder { .. }
+                | Self::Cone { .. }
+                | Self::Torus { .. }
+                | Self::Plane { .. }
+                | Self::Capsule { .. }
+                | Self::ConicalFrustum { .. }
+                | Self::Tetrahedron { .. }
+                | Self::Text { .. }
+        )
+    }
+}
+
 #[derive(Debug, Default, Component)]
 pub struct CommandBuffer {
     pub commands: Vec<DrawCommand>,

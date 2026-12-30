@@ -44,8 +44,10 @@ pub struct GraphicsPlugin;
 
 impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<RenderLayersManager>()
-            .add_systems(PostUpdate, sync_to_surface);
+        app.init_resource::<RenderLayersManager>().add_systems(
+            Update,
+            sync_to_surface.before(crate::render::flush_draw_commands),
+        );
     }
 }
 
@@ -88,6 +90,8 @@ pub struct FrustumProjection {
     pub top: f32,
     pub near: f32,
     pub far: f32,
+    /// frustum() or perspective() was called: keep it instead of following the canvas
+    pub fixed: bool,
 }
 
 impl CameraProjection for FrustumProjection {
@@ -146,7 +150,15 @@ pub fn set_frustum(
     let mut projection = projections
         .get_mut(entity)
         .map_err(|_| ProcessingError::GraphicsNotFound)?;
-    *projection = Projection::custom(FrustumProjection { left, right, bottom, top, near, far });
+    *projection = Projection::custom(FrustumProjection {
+        left,
+        right,
+        bottom,
+        top,
+        near,
+        far,
+        fixed: true,
+    });
     Ok(())
 }
 
@@ -174,13 +186,21 @@ impl ProcessingProjection {
 
 impl CameraProjection for ProcessingProjection {
     fn get_clip_from_view(&self) -> Mat4 {
+        // Bevy draws what has the larger depth in front, so for ortho() the near side has to come
+        // out as 1 and the far side as 0. The 2D view goes the other way, and its shapes are
+        // stacked to match.
+        let (near, far) = if self.fixed {
+            (self.near.max(self.far), self.near.min(self.far))
+        } else {
+            (self.near, self.far)
+        };
         Mat4::orthographic_rh(
             0.0,
             self.width,
             self.height, // bottom = height
             0.0,         // top = 0
-            self.near,
-            self.far,
+            near,
+            far,
         )
     }
 
@@ -316,31 +336,23 @@ pub fn create(
     Ok(entity)
 }
 
-#[allow(dead_code)]
-pub fn resize(
-    In((entity, width, height)): In<(Entity, u32, u32)>,
-    mut graphics_query: Query<&mut Projection>,
-) -> Result<()> {
-    let mut projection = graphics_query
-        .get_mut(entity)
-        .map_err(|_| ProcessingError::GraphicsNotFound)?;
-
-    if let Projection::Custom(ref mut custom_proj) = *projection {
-        custom_proj.update(width as f32, height as f32);
-        Ok(())
-    } else {
-        panic!(
-            "Expected custom projection for Processing graphics entity, this should not happen. If you are seeing this message, please report a bug."
-        );
-    }
-}
-
+/// Fits each canvas to its window after a resize: its texture, its readback buffer and its view,
+/// unless the sketch chose a view of its own. Bevy does the first by itself only when a
+/// `WindowResized` message reaches it, which can't be counted on: a host may not
+/// send one, and polling the input can use it up.
 pub fn sync_to_surface(
-    mut graphics_query: Query<(&mut Graphics, &RenderTarget)>,
+    mut graphics_query: Query<(
+        &mut Graphics,
+        &RenderTarget,
+        &mut Projection,
+        &mut Transform,
+        &mut SurfaceSize,
+    )>,
     windows: Query<&Window, (With<Surface>, Changed<Window>)>,
     render_device: Res<RenderDevice>,
 ) {
-    for (mut graphics, target) in graphics_query.iter_mut() {
+    for (mut graphics, target, mut projection, mut camera, mut surface_size) in &mut graphics_query
+    {
         let RenderTarget::Window(WindowRef::Entity(surface_entity)) = *target else {
             continue;
         };
@@ -365,7 +377,63 @@ pub fn sync_to_surface(
             "Graphics Readback Buffer",
         )
         .expect("Failed to reallocate readback buffer");
+
+        let (width, height) = (window.resolution.width(), window.resolution.height());
+        *surface_size = SurfaceSize(width.round() as u32, height.round() as u32);
+        resize_view(&mut projection, &mut camera, width, height);
+        // makes Bevy work out the size of its texture again, also when the view stays the same
+        projection.set_changed();
     }
+}
+
+/// The view of a canvas that is now `width` by `height`.
+fn resize_view(projection: &mut Projection, camera: &mut Transform, width: f32, height: f32) {
+    let Projection::Custom(custom) = &mut *projection else {
+        return;
+    };
+    match custom.get::<FrustumProjection>() {
+        Some(FrustumProjection {
+            fixed: false, far, ..
+        }) => {
+            // the camera only follows if the sketch hasn't moved it
+            let start = Vec3::new(0.0, 0.0, far / 10.0);
+            let untouched = camera.translation.abs_diff_eq(start, 1e-2)
+                && camera.rotation.angle_between(Quat::IDENTITY) < 1e-3;
+            let (frustum, start) = default_3d(width, height);
+            *projection = Projection::custom(frustum);
+            if untouched {
+                *camera = start;
+            }
+        }
+        _ => custom.update(width, height),
+    }
+}
+
+/// The view a 3D canvas of this size starts with.
+fn default_3d(width: f32, height: f32) -> (FrustumProjection, Transform) {
+    let fov = std::f32::consts::PI / 3.0; // 60 degrees
+    let camera_z = (height / 2.0) / (fov / 2.0).tan();
+    // Processing4 uses near = camera_z / 10, but that clips anything closer
+    // than ~camera_z/10 to the camera. Since `transform_set_position` lets the
+    // user move the camera without recomputing the projection, a small fixed
+    // near is safer and matches most engines' defaults.
+    let near = 1.0;
+
+    // Processing's y-down perspective: a symmetric frustum with top and bottom
+    // swapped, so +y goes down the screen like Java's P3D (Bevy's is y-up).
+    let half_h = near * (fov * 0.5).tan();
+    let half_w = half_h * width / height;
+    let frustum = FrustumProjection {
+        left: -half_w,
+        right: half_w,
+        bottom: half_h,
+        top: -half_h,
+        near,
+        far: camera_z * 10.0,
+        fixed: false,
+    };
+    let camera = Transform::from_xyz(0.0, 0.0, camera_z).looking_at(Vec3::ZERO, Vec3::Y);
+    (frustum, camera)
 }
 
 pub fn mode_3d(
@@ -378,37 +446,13 @@ pub fn mode_3d(
         .get(entity)
         .map_err(|_| ProcessingError::GraphicsNotFound)?;
 
-    let width = *width as f32;
-    let height = *height as f32;
-
-    let fov = std::f32::consts::PI / 3.0; // 60 degrees
-    let aspect = width / height;
-    let camera_z = (height / 2.0) / (fov / 2.0).tan();
-    // Processing4 uses near = camera_z / 10, but that clips anything closer
-    // than ~camera_z/10 to the camera. Since `transform_set_position` lets the
-    // user move the camera without recomputing the projection, a small fixed
-    // near is safer and matches most engines' defaults.
-    let near = 1.0;
-    let far = camera_z * 10.0;
-    let near_clip_plane = vec4(0.0, 0.0, -1.0, -near);
-
-    let mut projection = projections
+    let (frustum, camera) = default_3d(*width as f32, *height as f32);
+    *projections
         .get_mut(entity)
-        .map_err(|_| ProcessingError::GraphicsNotFound)?;
-
-    // Processing's y-down perspective: a symmetric frustum with top and bottom
-    // swapped, so +y goes down the screen like Java's P3D (Bevy's is y-up).
-    let half_h = near * (fov * 0.5).tan();
-    let half_w = half_h * aspect;
-    *projection = Projection::custom(FrustumProjection {
-        left: -half_w, right: half_w, bottom: half_h, top: -half_h, near, far,
-    });
-
-    let mut transform = transforms
+        .map_err(|_| ProcessingError::GraphicsNotFound)? = Projection::custom(frustum);
+    *transforms
         .get_mut(entity)
-        .map_err(|_| ProcessingError::GraphicsNotFound)?;
-
-    *transform = Transform::from_xyz(0.0, 0.0, camera_z).looking_at(Vec3::ZERO, Vec3::Y);
+        .map_err(|_| ProcessingError::GraphicsNotFound)? = camera;
 
     Ok(())
 }
@@ -460,7 +504,13 @@ pub fn perspective(
     let half_h = near * (fov * 0.5).tan();
     let half_w = half_h * aspect_ratio;
     *projection = Projection::custom(FrustumProjection {
-        left: -half_w, right: half_w, bottom: half_h, top: -half_h, near, far,
+        left: -half_w,
+        right: half_w,
+        bottom: half_h,
+        top: -half_h,
+        near,
+        far,
+        fixed: true,
     });
 
     Ok(())

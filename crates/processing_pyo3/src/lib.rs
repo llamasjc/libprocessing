@@ -184,12 +184,7 @@ pub(crate) fn reset_tracked_globals() {
 fn sync_globals(module: &Bound<'_, PyModule>, globals: &Bound<'_, PyAny>) -> PyResult<()> {
     let graphics =
         get_graphics(module)?.ok_or_else(|| PyRuntimeError::new_err("call size() first"))?;
-    let width = ::processing::prelude::surface_width(graphics.surface.entity)
-        .map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
-    let width = if width == 0 { graphics.width } else { width };
-    let height = ::processing::prelude::surface_height(graphics.surface.entity)
-        .map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
-    let height = if height == 0 { graphics.height } else { height };
+    let (width, height) = graphics.current_size()?;
     input::sync_globals(globals, graphics.surface.entity, width, height)?;
     surface::sync_globals(globals, &graphics.surface, width, height)?;
     time::sync_globals(globals)?;
@@ -247,6 +242,15 @@ fn create_graphics_context(
 
     let interactive = env != "script";
     let log_level = if interactive { Some("error") } else { None };
+
+    // size() again: the window that is there takes the new size. Closing it to open another
+    // crashes, because the first one's surface still needs it.
+    if let Some(graphics) = get_graphics(module)?
+        && graphics.surface.has_window()
+    {
+        return ::processing::prelude::surface_resize(graphics.surface.entity, width, height)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e}")));
+    }
 
     let has_existing = module
         .getattr("_graphics")

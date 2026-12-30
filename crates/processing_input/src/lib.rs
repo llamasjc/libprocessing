@@ -330,8 +330,8 @@ pub fn input_key_is_pressed() -> error::Result<bool> {
             .world()
             .resource::<ButtonInput<KeyCode>>()
             .get_pressed()
-            .next()
-            .is_some())
+            // a typed character comes without its key, and nothing says when it is let go
+            .any(|key| !matches!(key, KeyCode::Unidentified(_))))
     })
 }
 

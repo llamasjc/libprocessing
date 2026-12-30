@@ -34,6 +34,13 @@ impl Surface {
     }
 }
 
+impl Surface {
+    /// Whether this is the sketch's own window, and not an offscreen canvas or a second window.
+    pub(crate) fn has_window(&self) -> bool {
+        self.glfw_ctx.is_some()
+    }
+}
+
 #[pymethods]
 impl Surface {
     /// Opaque id for this object.

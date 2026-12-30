@@ -26,7 +26,7 @@ use bevy::{
 };
 use half::f16;
 
-use crate::pixel_cache::PixelCache;
+use crate::{pixel_cache::PixelCache, render::command::CommandBuffer};
 use processing_core::config::{Config, ConfigKey};
 use processing_core::error::{ProcessingError, Result};
 
@@ -209,7 +209,15 @@ pub fn load(In(path): In<PathBuf>, world: &mut World) -> Result<Entity> {
     while let LoadState::Loading = world.get_asset_server().load_state(&handle) {
         world.run_system_once(handle_internal_asset_events).unwrap();
     }
-    let images = world.resource::<Assets<bevy::image::Image>>();
+    let mut images = world.resource_mut::<Assets<bevy::image::Image>>();
+    // The asset server hands out one image per file. Every load gets its own copy, so that
+    // changing one leaves the others alone.
+    let mut image = images
+        .get(&handle)
+        .ok_or(ProcessingError::ImageNotFound)?
+        .clone();
+    to_8_bits(&mut image);
+    let handle = images.add(image);
     let image = images.get(&handle).ok_or(ProcessingError::ImageNotFound)?;
 
     let size = image.texture_descriptor.size;
@@ -234,8 +242,115 @@ pub fn load(In(path): In<PathBuf>, world: &mut World) -> Result<Entity> {
         .id())
 }
 
+/// Files with 16 bits per channel decode to texture formats that can't be drawn or read back here.
+fn to_8_bits(image: &mut bevy::image::Image) {
+    let channels = match image.texture_descriptor.format {
+        TextureFormat::R16Uint => 1,
+        TextureFormat::Rg16Uint => 2,
+        TextureFormat::Rgba16Unorm => 4,
+        _ => return,
+    };
+    let Some(data) = &image.data else {
+        return;
+    };
+    let byte = |c: &[u8]| ((u16::from_ne_bytes([c[0], c[1]]) as u32 * 255 + 32767) / 65535) as u8;
+    let rgba = data
+        .chunks_exact(2 * channels)
+        .flat_map(|px| {
+            let at = |i: usize| byte(&px[2 * i..]);
+            match channels {
+                1 => [at(0), at(0), at(0), 255],
+                2 => [at(0), at(0), at(0), at(1)],
+                _ => [at(0), at(1), at(2), at(3)],
+            }
+        })
+        .collect();
+    image.data = Some(rgba);
+    image.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
+}
+
+/// `resize(w, 0)` and `resize(0, h)` keep the proportions, as in Processing.
+fn fit_size(old: Extent3d, new: Extent3d) -> Extent3d {
+    let scaled = |side: u32, by: u32, of: u32| {
+        ((side as f32 * by as f32 / of.max(1) as f32).round() as u32).max(1)
+    };
+    let (width, height) = match (new.width, new.height) {
+        (0, 0) => (old.width, old.height),
+        (0, h) => (scaled(old.width, h, old.height), h),
+        (w, 0) => (w, scaled(old.height, w, old.width)),
+        size => size,
+    };
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+/// For each of `new` pixels along a side, the `old` ones it is made of and how much of each:
+/// all those under it when shrinking, the nearest two when growing.
+fn resample_weights(old: usize, new: usize) -> Vec<Vec<(usize, f32)>> {
+    let scale = old as f32 / new as f32;
+    (0..new)
+        .map(|i| {
+            if scale > 1.0 {
+                let (from, to) = (i as f32 * scale, (i + 1) as f32 * scale);
+                (from as usize..(to.ceil() as usize).min(old))
+                    .map(|j| (j, (to.min(j as f32 + 1.0) - from.max(j as f32)) / scale))
+                    .filter(|&(_, weight)| weight > 0.0)
+                    .collect()
+            } else {
+                let at = ((i as f32 + 0.5) * scale - 0.5).clamp(0.0, (old - 1) as f32);
+                let j = at as usize;
+                let part = at - j as f32;
+                vec![(j, 1.0 - part), ((j + 1).min(old - 1), part)]
+            }
+        })
+        .collect()
+}
+
+/// Scale pixels to a new size. Screen values are mixed, weighed by alpha, so that see-through
+/// pixels don't darken the edges.
+fn resample(pixels: &[LinearRgba], old: (usize, usize), new: (usize, usize)) -> Vec<LinearRgba> {
+    let source: Vec<Vec4> = pixels
+        .iter()
+        .map(|p| {
+            let c = Srgba::from(*p);
+            Vec4::new(
+                c.red * c.alpha,
+                c.green * c.alpha,
+                c.blue * c.alpha,
+                c.alpha,
+            )
+        })
+        .collect();
+    let (columns, rows) = (
+        resample_weights(old.0, new.0),
+        resample_weights(old.1, new.1),
+    );
+    // each row to its new width, then each column to its new height
+    let mut wide = Vec::with_capacity(new.0 * old.1);
+    for row in source.chunks_exact(old.0) {
+        wide.extend(
+            columns
+                .iter()
+                .map(|parts| parts.iter().map(|&(x, w)| row[x] * w).sum::<Vec4>()),
+        );
+    }
+    let mut out = Vec::with_capacity(new.0 * new.1);
+    for parts in &rows {
+        for x in 0..new.0 {
+            let c: Vec4 = parts.iter().map(|&(y, w)| wide[y * new.0 + x] * w).sum();
+            let alpha = c.w.max(f32::EPSILON);
+            out.push(Srgba::new(c.x / alpha, c.y / alpha, c.z / alpha, c.w).into());
+        }
+    }
+    out
+}
+
+/// Scale an image to a new size. `pixels` is what it holds now.
 pub fn resize(
-    In((entity, new_size)): In<(Entity, Extent3d)>,
+    In((entity, new_size, pixels)): In<(Entity, Extent3d, Vec<LinearRgba>)>,
     mut p_images: Query<&mut Image>,
     mut images: ResMut<Assets<bevy::image::Image>>,
     render_device: Res<RenderDevice>,
@@ -244,10 +359,20 @@ pub fn resize(
         .get_mut(entity)
         .map_err(|_| ProcessingError::ImageNotFound)?;
 
-    images
+    let old_size = p_image.size;
+    let new_size = fit_size(old_size, new_size);
+    let scaled = resample(
+        &pixels,
+        (old_size.width as usize, old_size.height as usize),
+        (new_size.width as usize, new_size.height as usize),
+    );
+    let data = pixels_to_bytes(&scaled, p_image.texture_format)?;
+    let mut image = images
         .get_mut(&p_image.handle)
-        .ok_or(ProcessingError::ImageNotFound)?
-        .resize_in_place(new_size);
+        .ok_or(ProcessingError::ImageNotFound)?;
+    image.texture_descriptor.size = new_size;
+    image.data = Some(data);
+    drop(image);
 
     p_image.readback_buffer = create_readback_buffer(
         &render_device,
@@ -484,13 +609,41 @@ pub fn destroy(
     In(entity): In<Entity>,
     mut commands: Commands,
     p_images: Query<&Image>,
+    waiting: Query<&CommandBuffer>,
 ) -> Result<()> {
     p_images
         .get(entity)
         .map_err(|_| ProcessingError::ImageNotFound)?;
 
-    commands.entity(entity).despawn();
+    if is_waited_for(entity, &waiting) {
+        commands.entity(entity).insert(Discarded);
+    } else {
+        commands.entity(entity).despawn();
+    }
     Ok(())
+}
+
+/// An image its owner is done with, but that a canvas has yet to draw.
+#[derive(Component)]
+pub struct Discarded;
+
+fn is_waited_for(entity: Entity, waiting: &Query<&CommandBuffer>) -> bool {
+    waiting
+        .iter()
+        .any(|buffer| buffer.commands.iter().any(|cmd| cmd.uses_image(entity)))
+}
+
+/// Frees the [`Discarded`] images that have been drawn by now.
+pub fn free_discarded(
+    mut commands: Commands,
+    discarded: Query<Entity, With<Discarded>>,
+    waiting: Query<&CommandBuffer>,
+) {
+    for entity in &discarded {
+        if !is_waited_for(entity, &waiting) {
+            commands.entity(entity).despawn();
+        }
+    }
 }
 
 /// Get the size in bytes of a single pixel for the given texture format.
@@ -686,6 +839,21 @@ pub fn set_sampler(
     Ok(())
 }
 
+/// The texture of an image. One that was made or resized since the last update isn't on the GPU
+/// yet, or has its old size there, so an update sends it first.
+pub fn current_texture(app: &mut App, entity: Entity) -> Result<Texture> {
+    let size = app
+        .world()
+        .get::<Image>(entity)
+        .ok_or(ProcessingError::ImageNotFound)?
+        .size;
+    let ready = gpu_image(app, entity).is_ok_and(|gpu| gpu.texture_descriptor.size == size);
+    if !ready {
+        app.update();
+    }
+    Ok(gpu_image(app, entity)?.texture.clone())
+}
+
 pub fn gpu_image(app: &mut App, entity: Entity) -> Result<&GpuImage> {
     let handle = app
         .world()
@@ -723,6 +891,32 @@ mod tests {
             let px = bytes_to_pixels(&bytes, format, 256, 1, 1024).unwrap();
             assert_eq!(pixels_to_bytes(&px, format).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn resizing_scales_the_picture() {
+        let (red, blue) = (LinearRgba::RED, LinearRgba::BLUE);
+        let row = [red, red, blue, blue];
+        assert_eq!(resample(&row, (4, 1), (2, 1)), [red, blue]);
+        assert_eq!(resample(&row, (4, 1), (4, 1)), row);
+        let big = resample(&row, (4, 1), (16, 3));
+        assert_eq!(big.len(), 48);
+        assert_eq!((big[0], big[47]), (red, blue));
+        // a see-through neighbor doesn't change the color
+        let half = resample(&[red, LinearRgba::NONE], (2, 1), (1, 1))[0];
+        assert!((half.red - 1.0).abs() < 1e-3 && (half.alpha - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_missing_side_keeps_the_proportions() {
+        let size = |width, height| Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        assert_eq!(fit_size(size(200, 100), size(50, 0)), size(50, 25));
+        assert_eq!(fit_size(size(200, 100), size(0, 50)), size(100, 50));
+        assert_eq!(fit_size(size(200, 100), size(30, 40)), size(30, 40));
     }
 
     #[test]

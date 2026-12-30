@@ -12,7 +12,8 @@ use lyon::tessellation::{
 pub struct MeshBuilder<'a> {
     mesh: &'a mut Mesh,
     color: Color,
-    begin_vertex_count: u32,
+    begin_vertex_count: usize,
+    begin_index_count: usize,
 }
 
 impl<'a> MeshBuilder<'a> {
@@ -21,6 +22,7 @@ impl<'a> MeshBuilder<'a> {
             mesh,
             color,
             begin_vertex_count: 0,
+            begin_index_count: 0,
         }
     }
 
@@ -73,7 +75,8 @@ impl<'a> MeshBuilder<'a> {
 
 impl<'a> GeometryBuilder for MeshBuilder<'a> {
     fn begin_geometry(&mut self) {
-        self.begin_vertex_count = self.vertex_count() as u32;
+        self.begin_vertex_count = self.vertex_count();
+        self.begin_index_count = self.mesh.indices().map_or(0, |i| i.len());
     }
 
     fn add_triangle(&mut self, a: VertexId, b: VertexId, c: VertexId) {
@@ -83,7 +86,19 @@ impl<'a> GeometryBuilder for MeshBuilder<'a> {
     }
 
     fn abort_geometry(&mut self) {
-        todo!("Implement abort_geometry if needed");
+        // the tessellator gave up (a NaN coordinate, say): the mesh goes back to what it was
+        let count = self.begin_vertex_count;
+        for (_, values) in self.mesh.attributes_mut() {
+            match values {
+                VertexAttributeValues::Float32x2(v) => v.truncate(count),
+                VertexAttributeValues::Float32x3(v) => v.truncate(count),
+                VertexAttributeValues::Float32x4(v) => v.truncate(count),
+                _ => {}
+            }
+        }
+        if let Some(Indices::U32(indices)) = self.mesh.indices_mut() {
+            indices.truncate(self.begin_index_count);
+        }
     }
 }
 
@@ -103,5 +118,27 @@ impl<'a> StrokeGeometryBuilder for MeshBuilder<'a> {
         let pos = vertex.position();
         let position = [pos.x, pos.y, 0.0];
         Ok(self.push_vertex(position))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::primitive::empty_mesh;
+
+    #[test]
+    fn a_shape_given_up_on_leaves_no_trace() {
+        let mut mesh = empty_mesh();
+        let size = |mesh: &Mesh| (mesh.count_vertices(), mesh.indices().unwrap().len());
+        for (give_up, expected) in [(false, (3, 3)), (true, (3, 3)), (false, (6, 6))] {
+            let mut builder = MeshBuilder::new(&mut mesh, Color::WHITE);
+            builder.begin_geometry();
+            let [a, b, c] = [0.0, 1.0, 2.0].map(|x| builder.push_vertex([x, x * x, 0.0]));
+            builder.add_triangle(a, b, c);
+            if give_up {
+                builder.abort_geometry();
+            }
+            assert_eq!(size(&mesh), expected);
+        }
     }
 }

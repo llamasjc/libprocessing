@@ -287,9 +287,8 @@ pub fn tessellate_path(
     match mode {
         TessellationMode::Fill => {
             let mut tessellator = FillTessellator::new();
-            tessellator
-                .tessellate_path(path, &FillOptions::default(), &mut builder)
-                .expect("Failed to tessellate fill");
+            // a shape it can't take (a NaN coordinate) isn't drawn, as in Processing
+            let _ = tessellator.tessellate_path(path, &FillOptions::default(), &mut builder);
         }
         TessellationMode::Stroke(weight) => {
             let snapped = SNAP.get().is_some().then(|| snap_path(path));
@@ -300,9 +299,7 @@ pub fn tessellate_path(
                 .with_line_cap(stroke_config.line_cap.to_lyon())
                 .with_line_join(stroke_config.line_join.to_lyon());
 
-            tessellator
-                .tessellate_path(path, &options, &mut builder)
-                .expect("Failed to tessellate stroke");
+            let _ = tessellator.tessellate_path(path, &options, &mut builder);
         }
     }
 }
