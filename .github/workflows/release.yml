@@ -2,7 +2,9 @@ name: Release
 
 # By hand: Actions > Release > Run workflow, on the branch `fork`, with the tag
 # to build. It uses this file as it is on the branch, so a release that failed
-# over something in here can be built again without a new tag.
+# over something in here can be built again without a new tag. A release that
+# only lacks the Mac wheels, because GitHub had no machine for them, can be
+# finished with finish_run; the number is the one in the address of that run.
 on:
   push:
     tags: ['v*']
@@ -11,15 +13,20 @@ on:
       tag:
         description: 'Tag to build and release (empty: the ref picked above)'
         default: ''
+      finish_run:
+        description: 'Number of an earlier run of the same tag that only lacks the Mac wheels: build those, take the rest from it'
+        default: ''
 
 permissions:
   contents: read
+  actions: read   # finish_run takes files from another run
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   generate-stubs:
+    if: ${{ !inputs.finish_run }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -84,6 +91,7 @@ jobs:
           path: crates/processing_pyo3/dist
 
   macos:
+    if: ${{ !cancelled() && (needs.generate-stubs.result == 'success' || inputs.finish_run) }}
     runs-on: ${{ matrix.runner }}
     needs: generate-stubs
     strategy:
@@ -95,7 +103,7 @@ jobs:
           - runner: macos-15-intel
             target: aarch64
           # TODO: lets add the x86_64 build when we have a moment
-    steps:
+    steps: &mac_wheels
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -104,9 +112,17 @@ jobs:
         with:
           python-version: '3.x'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: ${{ !inputs.finish_run }}
         with:
           name: type-stubs
           path: crates/processing_pyo3/mewnala
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: ${{ inputs.finish_run }}
+        with:
+          name: type-stubs
+          path: crates/processing_pyo3/mewnala
+          run-id: ${{ inputs.finish_run }}
+          github-token: ${{ github.token }}
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -131,6 +147,17 @@ jobs:
         with:
           name: wheels-macos-${{ matrix.target }}
           path: crates/processing_pyo3/dist
+
+  # GitHub sometimes finds no machine for a Mac job and cancels it after a
+  # while. Ask once more, so that this doesn't cost the whole release.
+  macos-again:
+    needs: [generate-stubs, macos]
+    if: ${{ !cancelled() && needs.macos.result == 'cancelled' }}
+    runs-on: macos-15-intel
+    strategy:
+      matrix:
+        target: [aarch64]
+    steps: *mac_wheels
 
   windows:
     runs-on: windows-latest
@@ -183,6 +210,7 @@ jobs:
 
   ffi-linux:
     name: FFI Linux (x86_64)
+    if: ${{ !inputs.finish_run }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -207,8 +235,9 @@ jobs:
 
   ffi-macos:
     name: FFI macOS (aarch64)
+    if: ${{ !inputs.finish_run }}
     runs-on: macos-15-intel   # see the macos job
-    steps:
+    steps: &mac_ffi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -233,8 +262,16 @@ jobs:
           name: libprocessing-macos-aarch64
           path: libprocessing-${{ env.TAG }}-macos-aarch64.tar.gz
 
+  ffi-macos-again:
+    name: FFI macOS (aarch64), second try
+    needs: ffi-macos
+    if: ${{ !cancelled() && needs.ffi-macos.result == 'cancelled' }}
+    runs-on: macos-15-intel
+    steps: *mac_ffi
+
   ffi-windows:
     name: FFI Windows (x64)
+    if: ${{ !inputs.finish_run }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -279,11 +316,28 @@ jobs:
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
-    needs: [ffi-linux, ffi-macos, ffi-windows, linux, macos, windows, sdist]
+    # everything has to be built; for the Mac files, by either try
+    if: >-
+      ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || inputs.tag != '')
+      && (needs.macos.result == 'success' || needs.macos-again.result == 'success')
+      && (inputs.finish_run
+      || (needs.ffi-linux.result == 'success' && needs.ffi-windows.result == 'success'
+      && needs.linux.result == 'success' && needs.windows.result == 'success'
+      && needs.sdist.result == 'success'
+      && (needs.ffi-macos.result == 'success' || needs.ffi-macos-again.result == 'success'))) }}
+    needs: [ffi-linux, ffi-macos, ffi-macos-again, ffi-windows, linux, macos, macos-again, windows, sdist]
     permissions:
       contents: write
+      actions: read
     steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: ${{ inputs.finish_run }}
+        with:
+          pattern: '{libprocessing,wheels}-*'
+          merge-multiple: true
+          path: release-assets
+          run-id: ${{ inputs.finish_run }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: libprocessing-*
@@ -294,6 +348,15 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: release-assets
+      - name: Check that every file is there
+        working-directory: release-assets
+        run: |
+          ls -l
+          for f in "libprocessing-$TAG-linux-x86_64.tar.gz" "libprocessing-$TAG-macos-aarch64.tar.gz" \
+                   "libprocessing-$TAG-windows-x64.zip" mewnala-*manylinux*.whl \
+                   mewnala-*macosx*arm64.whl mewnala-*win_amd64.whl mewnala-*.tar.gz; do
+            [ -f "$f" ] || { echo "missing: $f"; exit 1; }
+          done
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ env.TAG }}
